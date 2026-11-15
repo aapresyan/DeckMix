@@ -1,0 +1,8 @@
+.DS_Store
+.build/
+DeckMix.app/
+tools/.venv/
+__pycache__/
+# Your own library exports (made by the tools, personal data)
+rekordbox-library.xml
+usb/
