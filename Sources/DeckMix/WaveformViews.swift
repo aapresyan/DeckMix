@@ -417,14 +417,19 @@ struct ZoomWaveform: View {
             Color.clear.onAppear { width = g.size.width }.onChange(of: g.size.width) { _, v in width = v }
         })
         .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 1)
+        // Press and hold on a playing track: it stops, and plays on when you let go (dragging meanwhile
+        // scratches). On a stopped track, dragging moves through it.
+        .gesture(DragGesture(minimumDistance: 0)
             .onChanged { g in
                 guard deck.hasTrack else { return }
+                if g.translation == .zero && lastDrag == 0 && deck.playing { deck.holdPlatter(true) }
                 let dx = g.translation.width - lastDrag
                 lastDrag = g.translation.width
-                deck.seek(deck.position - Double(dx) / pxPerSecond)
+                if dx == 0 { return }
+                if deck.platterHeld { deck.movePlatter(-Double(dx) / pxPerSecond) }
+                else { deck.seek(deck.position - Double(dx) / pxPerSecond) }
             }
-            .onEnded { _ in lastDrag = 0 })
+            .onEnded { _ in lastDrag = 0; deck.holdPlatter(false) })
         .trackDrop(deck: deck.index)
     }
 
@@ -495,7 +500,19 @@ struct ZoomWaveform: View {
                 gc.label(label, size: 9, color: color, at: CGPoint(x: x + 4, y: 14))
             }
         }
-        marker(deck.cuePoint, V.orange, nil)
+        // CUE point: a bigger orange marker, top and bottom, with its name
+        do {
+            let x = (deck.cuePoint - t0) * pps
+            if x > -12 && x < Double(size.width) + 12 {
+                let h = size.height
+                var tri = Path()
+                tri.move(to: CGPoint(x: x - 8, y: 0)); tri.addLine(to: CGPoint(x: x + 8, y: 0)); tri.addLine(to: CGPoint(x: x, y: 10))
+                tri.move(to: CGPoint(x: x - 8, y: h)); tri.addLine(to: CGPoint(x: x + 8, y: h)); tri.addLine(to: CGPoint(x: x, y: h - 10))
+                gc.fill(tri, with: .color(V.orange))
+                gc.fill(Path(CGRect(x: x - 1, y: 0, width: 2, height: h)), with: .color(V.orange.opacity(0.85)))
+                gc.label("CUE", size: 9, color: V.orange, at: CGPoint(x: x + 5, y: h - 16))
+            }
+        }
         for (i, h) in deck.hotCues.enumerated() {
             if let h { marker(h, V.hotCue[i], String(UnicodeScalar(65 + i)!)) }
         }
@@ -530,8 +547,13 @@ struct OverviewWaveform: View {
                                 gc.fill(Path(CGRect(x: x, y: 0, width: 2, height: 5)), with: .color(V.hotCue[i]))
                             }
                         }
+                        // CUE point: orange line with a triangle underneath
                         let cx = deck.cuePoint / d * size.width
-                        gc.fill(Path(CGRect(x: cx, y: size.height - 5, width: 2, height: 5)), with: .color(V.orange))
+                        gc.fill(Path(CGRect(x: cx - 0.5, y: 0, width: 1.5, height: size.height)), with: .color(V.orange.opacity(0.8)))
+                        var tri = Path()
+                        tri.move(to: CGPoint(x: cx - 5, y: size.height)); tri.addLine(to: CGPoint(x: cx + 5, y: size.height))
+                        tri.addLine(to: CGPoint(x: cx, y: size.height - 7)); tri.closeSubpath()
+                        gc.fill(tri, with: .color(V.orange))
                     }
                     LiveCanvas(interval: 1.0 / 20) { gc, size in
                         guard deck.duration > 0 else { return }

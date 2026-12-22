@@ -1,7 +1,15 @@
 # DeckMix
 
-A two-deck DJ app for macOS, in the style of rekordbox, made for the Pioneer DDJ-400 controller.
-SwiftUI app built with Swift Package Manager; no Xcode project needed.
+A DJ app for macOS with two or four decks, in the style of rekordbox and made for the Pioneer DDJ-400.
+It also works with just a mouse and keyboard. Written in Swift and SwiftUI, with its own audio engine.
+
+## Features
+
+- **Decks:** 2 or 4, with scrolling waveforms (3-band, blue or red), a CUE marker, and beat jumps from 1/32 to 128 beats
+- **DDJ-400:** jog wheel scratching, backspin and track search, performance pads and button lights
+- **Effects:** a filter with resonance and a reverb, each sent to deck 1, deck 2 or the master
+- **Sampler:** 909-style drums on the right deck's pads, and a synth in A minor with octave shift on the left deck's
+- **Library:** import from rekordbox or a rekordbox USB stick, or add your own music folders. Your music files are never changed
 
 ## Requirements
 
@@ -56,7 +64,7 @@ The app can also run these itself once `tools/.venv` exists. The exported XML fi
 
 | Path | What it is |
 |---|---|
-| `Sources/DeckMix/` | The app: decks, mixer, waveforms, audio engine (`Engine.swift`, `DSP.swift`, `Reverb.swift`), DDJ-400 MIDI (`MIDI.swift`) |
+| `Sources/DeckMix/` | The app: decks, mixer, waveforms, audio engine (`Engine.swift`, `DSP.swift`, `Reverb.swift`, `Sampler.swift`), DDJ-400 MIDI (`MIDI.swift`) |
 | `Resources/` | App icon and Lato fonts (SIL Open Font License, see `Fonts/FONTS-LICENSE.txt`) |
 | `tools/` | rekordbox / USB import scripts and `make_icon.swift` (redraws the icon) |
 | `build.sh` | Builds `DeckMix.app` |

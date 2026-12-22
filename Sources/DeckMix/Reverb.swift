@@ -2,7 +2,7 @@ import Foundation
 
 /// Reverb settings, written by the UI / MIDI, read by the audio thread.
 struct ReverbParams {
-    var send = 0.0                 // how much of the mix goes in (DDJ HEADPHONES LEVEL)
+    var send = 0.0                 // how much of the mix goes in (DDJ HEADPHONES MIX, CUE/MASTER)
     var mix = 0.5                  // how loud the reverb comes back
     var decay = 0.5, predelay = 0.15, low = 0.5, high = 0.5, shimmer = 0.0
     var type = 0                   // 0 plate, 1 room, 2 spring

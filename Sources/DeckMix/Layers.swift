@@ -3,6 +3,8 @@ import QuartzCore
 
 /// Off in snapshot renders (ImageRenderer can't draw AppKit views); on in the app.
 nonisolated(unsafe) var layerIsolation = true
+/// Set by `--snapshot`: no MIDI, no audio output.
+nonisolated(unsafe) var snapshotMode = false
 
 // MARK: - Drawing that works in a SwiftUI Canvas and in a plain AppKit view
 

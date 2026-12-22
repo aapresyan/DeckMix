@@ -3,6 +3,7 @@ import SwiftUI
 // MARK: - Deck (Vital style)
 
 struct DeckPanel: View {
+    @Environment(AppModel.self) private var app
     @Bindable var deck: DeckModel
     var mirrored = false
 
@@ -41,8 +42,22 @@ struct DeckPanel: View {
 
     // MARK: rows
 
+    /// 4 decks: which deck this side of the controller plays (1 / 3 on the left, 2 / 4 on the right).
+    private var sideSwitch: some View {
+        let s = deck.index % 2
+        return VStack(spacing: 4) {
+            ForEach([s, s + 2], id: \.self) { i in
+                VButton(title: "\(i + 1)", on: app.side[s] == i, filled: true, width: 24, height: 24, fontSize: 11, hPad: 0) {
+                    if app.side[s] != i { app.switchSide(s) }
+                }
+                .help("Play deck \(i + 1) on this side of the controller")
+            }
+        }
+    }
+
     private var infoRow: some View {
         HStack(spacing: 6) {
+            if app.deckCount == 4 { sideSwitch }
             VWell(rounding: V.rounding) {
                 Group {
                     if let t = deck.track { ArtworkView(track: t, size: 52) }
@@ -128,17 +143,18 @@ struct DeckPanel: View {
                 ForEach(Array(DeckModel.PadMode.allCases.enumerated()), id: \.element) { i, m in
                     if i > 0 { Rectangle().fill(V.labelBg).frame(width: 1, height: 12) }
                     Button {
-                        // BEAT JUMP again flips its page (1-8 / 16-128 beats), like the DDJ's button
+                        // BEAT JUMP again moves to its next page (1-8 / 16-128 / 1/32-1/4 beats), like the DDJ's button
                         if m == .beatJump && deck.padMode == .beatJump { deck.flipJumpPage() } else { deck.padMode = m }
                     } label: {
                         HStack(spacing: 3) {
-                            Text(m.rawValue).font(V.font(9))
+                            // 4 decks leave less room: BEAT LOOP / BEAT JUMP shortened to LOOP / JUMP
+                            Text(app.deckCount == 4 && m != .hotCue && m != .sampler ? String(m.rawValue.dropFirst(5)) : m.rawValue).font(V.font(9))
                                 .foregroundStyle(deck.padMode == m ? V.primary : P.print)
                                 .fixedSize()
                             if m == .beatJump {
-                                // page dots: 1-8 beats, 16-128 beats
+                                // page dots: 1-8 beats, 16-128 beats, 1/32-1/4 beat
                                 HStack(spacing: 2) {
-                                    ForEach(0..<2, id: \.self) { pg in
+                                    ForEach(0..<3, id: \.self) { pg in
                                         Circle().fill(deck.jumpPage == pg ? (deck.padMode == .beatJump ? V.primary : P.print) : P.print.opacity(0.35))
                                             .frame(width: 3, height: 3)
                                     }
@@ -150,6 +166,17 @@ struct DeckPanel: View {
                     }
                     .buttonStyle(.plain)
                     .help(m == .beatJump ? "Beat jump — click again for the other page (1–8 / 16–128 beats)" : m.rawValue.capitalized)
+                    if m == .sampler && deck.playsNotes && deck.padMode == .sampler {
+                        // note pads: octave down / up
+                        HStack(spacing: 3) {
+                            Button { deck.shiftOctave(-1) } label: { Text("−").font(V.font(10)).foregroundStyle(P.print) }
+                                .buttonStyle(.plain).help("Octave down")
+                            Text("\(deck.noteOctave >= 0 ? "+" : "")\(deck.noteOctave)").font(V.font(9)).monospacedDigit()
+                                .foregroundStyle(V.primary).frame(width: 14)
+                            Button { deck.shiftOctave(1) } label: { Text("+").font(V.font(10)).foregroundStyle(P.print) }
+                                .buttonStyle(.plain).help("Octave up")
+                        }
+                    }
                 }
                 Rectangle().fill(V.labelBg).frame(height: 1)
             }
@@ -190,7 +217,7 @@ struct DeckPanel: View {
     @ViewBuilder private func padLabel(_ i: Int, _ text: String) -> some View {
         if deck.padMode == .beatJump {
             let b = deck.jumpSizes[i]
-            let n = Text("\(Int(abs(b)))")
+            let n = Text(DeckModel.beatsText(abs(b)))
             HStack(spacing: 6) {
                 if b < 0 { Text("◀"); n } else { n; Text("▶") }
             }
@@ -207,9 +234,15 @@ struct DeckPanel: View {
             return (name, V.hotCue[i].dulled, set, set ? "Hot cue \(name) — shift-click to delete" : "Set hot cue \(name)")
         case .beatJump:
             let b = deck.jumpSizes[i]
-            let n = Int(abs(b))
+            let n = DeckModel.beatsText(abs(b))
             let back = b < 0
-            return (back ? "◀\u{2002}\(n)" : "\(n)\u{2002}▶", V.primary.dulled, deck.litPad == i, "Jump \(back ? "back" : "forward") \(n) beat\(n == 1 ? "" : "s")")
+            return (back ? "◀\u{2002}\(n)" : "\(n)\u{2002}▶", V.primary.dulled, deck.litPad == i, "Jump \(back ? "back" : "forward") \(n) beat\(abs(b) == 1 ? "" : "s")")
+        case .sampler where deck.playsNotes:
+            let name = NoteSynth.name(i, octave: deck.noteOctave)
+            return (name, V.primary.dulled, deck.litPad == i, "Play \(name) (A minor) — octave with − / + next to SAMPLER, or SHIFT + pad 1 / 2 on the DDJ")
+        case .sampler:
+            let name = Sampler.names[i]
+            return (name, V.hotCue[i].dulled, deck.litPad == i, "Play \(name.lowercased()) (909 kit) — shift-click to stop it")
         case .beatLoop:
             let b = DeckModel.loopBeats[i]
             return (DeckModel.beatsText(b), P.loop, isLoop(b), "\(DeckModel.beatsText(b))-beat loop")
@@ -471,21 +504,26 @@ struct MixerPanel: View {
     var body: some View {
         VSection(title: "MIXER", power: nil) {
             HStack(alignment: .top, spacing: 4) {
-                ChannelStrip(deck: app.decks[0])
+                // 4 decks: channels 3 1 | 2 4, like a four-channel mixer
+                if app.deckCount == 4 { ChannelStrip(deck: app.allDecks[2]) }
+                ChannelStrip(deck: app.allDecks[0])
                 masterColumn(app.mixer)
-                ChannelStrip(deck: app.decks[1])
+                ChannelStrip(deck: app.allDecks[1])
+                if app.deckCount == 4 { ChannelStrip(deck: app.allDecks[3]) }
             }
         }
-        .frame(width: 152)
+        .frame(width: app.deckCount == 4 ? 248 : 152)
     }
 
     private func masterColumn(_ m: MixerModel) -> some View {
         VStack(spacing: 4) {
             HStack(spacing: 3) {
                 // channel 1 and channel 2 levels, the dB marks centred between them
-                XoneMeter(level: { let p = app.decks[0].p.pointee; return max(p.meterL, p.meterR) }, segments: 16)
+                // the decks each side of the controller plays
+                let l = app.allDecks[app.side[0]], r = app.allDecks[app.side[1]]
+                XoneMeter(level: { let p = l.p.pointee; return max(p.meterL, p.meterR) }, segments: 16)
                 MeterScale(segments: 16).frame(width: 20)
-                XoneMeter(level: { let p = app.decks[1].p.pointee; return max(p.meterL, p.meterR) }, segments: 16)
+                XoneMeter(level: { let p = r.p.pointee; return max(p.meterL, p.meterR) }, segments: 16)
             }
             .frame(maxHeight: .infinity)
             VKnob(value: Bindable(m).cueMix, label: "CUE MIX", size: 22, defaultValue: 0,

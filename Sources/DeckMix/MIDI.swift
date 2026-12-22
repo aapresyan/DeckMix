@@ -136,6 +136,9 @@ enum DDJ400 {
     // deck channel jog (relative, 64 = still)
     static let jogRing: UInt8 = 0x21
     static let jogPlatterVinyl: UInt8 = 0x22
+    /// Sent to the DDJ (note on the deck channel): vinyl mode on, so touching the platter top scratches
+    /// (0x22 + touch) instead of bending the pitch. rekordbox sends it too.
+    static let vinylMode: UInt8 = 0x17
     static let jogPlatter: UInt8 = 0x23
     static let jogShift: UInt8 = 0x29
     static let vuMeter: UInt8 = 0x02          // LED out
@@ -168,6 +171,7 @@ enum DDJ400 {
     static let modeHotCue: UInt8 = 0x1B
     static let modeBeatLoop: UInt8 = 0x6D
     static let modeBeatJump: UInt8 = 0x20
+    static let modeSampler: UInt8 = 0x22      // SAMPLER (pads then send 0x30-0x37; SHIFT + pad = stop)
     static let syncLong: UInt8 = 0x5C   // BEAT SYNC held: set as tempo master
     static let quantize: UInt8 = 0x68
     // channel 7 notes

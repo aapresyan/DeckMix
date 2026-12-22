@@ -6,6 +6,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
     let out = URL(fileURLWithPath: CommandLine.arguments[i + 1])
     MainActor.assumeIsolated {
         trackDropEnabled = false
+        snapshotMode = true
         let env = ProcessInfo.processInfo.environment
         layerIsolation = env["SNAP_LIVE"] != nil     // SNAP_LIVE: draw through the real window views
         let app = AppModel()
@@ -25,16 +26,15 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
         let view = VStack(spacing: V.padding) {
             TopBar()
             VSection(title: "DECKS", power: nil) {
-                VStack(spacing: V.padding) {
-                    VWell { ZoomWaveform(deck: app.decks[0]) }
-                    VWell { ZoomWaveform(deck: app.decks[1]) }
+                VStack(spacing: app.deckCount == 4 ? 3 : V.padding) {
+                    ForEach(app.decks, id: \.index) { d in VWell { ZoomWaveform(deck: d) } }
                 }
             }
             .frame(height: 176)
             HStack(spacing: 6) {
-                DeckPanel(deck: app.decks[0])
+                DeckPanel(deck: app.allDecks[app.side[0]])
                 MixerPanel(app: app)
-                DeckPanel(deck: app.decks[1])
+                DeckPanel(deck: app.allDecks[app.side[1]])
             }
             .frame(height: DeckPanel.height)
             Spacer(minLength: 0)

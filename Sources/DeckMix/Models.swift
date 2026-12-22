@@ -2,6 +2,7 @@ import AppKit
 import CoreAudio
 import Foundation
 import Observation
+import IOKit.pwr_mgt
 
 @Observable final class DeckModel {
     let index: Int
@@ -48,7 +49,7 @@ import Observation
     var fader = 1.0 { didSet { p.pointee.fader = fader } }
     var pfl = false { didSet { p.pointee.pfl = pfl } }
 
-    enum PadMode: String, CaseIterable { case hotCue = "HOT CUE", beatLoop = "BEAT LOOP", beatJump = "BEAT JUMP" }
+    enum PadMode: String, CaseIterable { case hotCue = "HOT CUE", beatLoop = "BEAT LOOP", beatJump = "BEAT JUMP", sampler = "SAMPLER" }
     /// Follows the pad mode chosen on the DDJ (seen from the pads it sends), or picked on screen.
     var padMode: PadMode = .hotCue {
         didSet {
@@ -69,14 +70,16 @@ import Observation
     var litPad: Int?
     static let jumpBeats: [Double] = [-1, 1, -2, 2, -4, 4, -8, 8]
     static let jumpBeatsPage2: [Double] = [-16, 16, -32, 32, -64, 64, -128, 128]
+    /// Page 3: tiny jumps for lining a track up with the other one by ear.
+    static let jumpBeatsPage3: [Double] = [-1.0 / 32, 1.0 / 32, -1.0 / 16, 1.0 / 16, -1.0 / 8, 1.0 / 8, -1.0 / 4, 1.0 / 4]
     /// Beat jump pads page: 0 = 1-8 beats, 1 = 16-128 beats. Pressing BEAT JUMP again flips it.
     var jumpPage: Int = UserDefaults.standard.integer(forKey: "jumpPage") {
         didSet { UserDefaults.standard.set(jumpPage, forKey: "jumpPage") }
     }
-    var jumpSizes: [Double] { jumpPage == 1 ? DeckModel.jumpBeatsPage2 : DeckModel.jumpBeats }
-    func flipJumpPage() { jumpPage = 1 - jumpPage }
+    var jumpSizes: [Double] { jumpPage == 2 ? DeckModel.jumpBeatsPage3 : jumpPage == 1 ? DeckModel.jumpBeatsPage2 : DeckModel.jumpBeats }
+    func flipJumpPage() { jumpPage = (jumpPage + 1) % 3 }
     static let loopBeats: [Double] = [0.25, 0.5, 1, 2, 4, 8, 16, 32]
-    static func beatsText(_ b: Double) -> String { b == 0.25 ? "1/4" : b == 0.5 ? "1/2" : "\(Int(b))" }
+    static func beatsText(_ b: Double) -> String { b < 1 && b > 0 ? "1/\(Int((1 / b).rounded()))" : "\(Int(b))" }
 
     func padDown(_ i: Int, shifted: Bool = false) {
         litPad = i
@@ -84,12 +87,32 @@ import Observation
         case .hotCue: shifted ? clearHotCue(i) : hotCueDown(i)
         case .beatJump: if !shifted { beatJump(jumpSizes[i]) }
         case .beatLoop: if !shifted { beatLoop(DeckModel.loopBeats[i]) }
+        case .sampler:
+            if playsNotes {
+                // SHIFT + pad 1 / 2: octave down / up
+                if shifted { if i == 0 { shiftOctave(-1) } else if i == 1 { shiftOctave(1) } }
+                else { notes?.noteOn(i) }
+            } else {
+                shifted ? sampler?.stop(i) : sampler?.trigger(i)
+            }
         }
     }
+    /// Left decks (1, 3) play the note synth in SAMPLER mode, right decks (2, 4) the 909 kit.
+    var playsNotes: Bool { index % 2 == 0 }
+    @ObservationIgnored var notes: NoteSynth?
+    /// Octave of the note pads (−2…+2), shown on screen.
+    var noteOctave = 0
+    func shiftOctave(_ d: Int) {
+        notes?.shiftOctave(d)
+        noteOctave = notes?.octave.pointee ?? 0
+    }
+    /// The 909 kit the SAMPLER pads play (shared by every deck).
+    @ObservationIgnored var sampler: Sampler?
 
     func padUp(_ i: Int) {
         if litPad == i { litPad = nil }
         if padMode == .hotCue { hotCueUp(i) }
+        if padMode == .sampler && playsNotes { notes?.noteOff(i) }
     }
 
     @ObservationIgnored private var previewing = false
@@ -112,6 +135,12 @@ import Observation
     var beatLength: Double? { bpm.map { 60 / $0 } }
     var currentBPM: Double? { bpm.map { $0 * (1 + pitch) } }
     var atCue: Bool { abs(position - cuePoint) < 0.02 }
+
+    /// Mouse held on the big waveform of a playing track: the record stops like a hand on vinyl.
+    func holdPlatter(_ on: Bool) { p.pointee.mouseHold = on }
+    /// While held: move the record by this many seconds (scratching with the mouse).
+    func movePlatter(_ seconds: Double) { p.pointee.mouseScrub += seconds * srcRate }
+    var platterHeld: Bool { p.pointee.mouseHold }
 
     func seek(_ seconds: Double) {
         guard hasTrack else { return }
@@ -412,7 +441,7 @@ import Observation
     var filterTarget = FilterTarget(rawValue: UserDefaults.standard.object(forKey: "filterTarget") as? Int ?? 2) ?? .master {
         didSet { m.pointee.fxTarget = filterTarget.rawValue; UserDefaults.standard.set(filterTarget.rawValue, forKey: "filterTarget") }
     }
-    /// Send reverb (REVERB panel): SEND is the DDJ's HEADPHONES LEVEL knob; the rest is set in the app and remembered.
+    /// Send reverb (REVERB panel): SEND is the DDJ's HEADPHONES MIX (CUE/MASTER) knob; the rest is set in the app and remembered.
     enum VerbType: Int, CaseIterable { case plate, room, spring
         var name: String { ["PLATE", "ROOM", "SPRING"][rawValue] }
     }
@@ -452,7 +481,29 @@ import Observation
     @ObservationIgnored let engine = MixEngine()
     @ObservationIgnored let output: AudioOutput
     @ObservationIgnored let midi = MIDIManager()
-    let decks: [DeckModel]
+    /// All four decks; `decks` are the ones in use (2 or 4, Settings in the top bar).
+    let allDecks: [DeckModel]
+    var decks: [DeckModel] { Array(allDecks.prefix(deckCount)) }
+    var deckCount: Int = UserDefaults.standard.integer(forKey: "deckCount") == 4 ? 4 : 2 {
+        didSet {
+            UserDefaults.standard.set(deckCount, forKey: "deckCount")
+            if deckCount == 2 {
+                for d in allDecks.dropFirst(2) { d.playing = false; d.pfl = false }
+                side = [0, 1]
+            }
+        }
+    }
+    /// Which deck each side of the controller plays: left 0 or 2 (deck 1 / 3), right 1 or 3 (deck 2 / 4).
+    var side: [Int] = [0, 1] { didSet { sidesChanged() } }
+    func switchSide(_ s: Int) { if deckCount == 4 { side[s] = side[s] == s ? s + 2 : s } }
+    private func sideDeck(_ ch: UInt8) -> DeckModel { allDecks[side[Int(ch)]] }
+    private func sidesChanged() {
+        engine.master.pointee.sideL = side[0]
+        engine.master.pointee.sideR = side[1]
+        for d in allDecks { d.other = allDecks[side[d.index % 2 == 0 ? 1 : 0]] }
+        ledCache.removeAll()
+        if controllerName != nil { side.forEach { sendPadMode(allDecks[$0]) } }
+    }
     let mixer: MixerModel
     let library = Library()
 
@@ -464,7 +515,7 @@ import Observation
     var shift = false
     /// Tempo master deck (rekordbox-style): the first deck to play, passed on when it stops,
     /// or set with a long press on BEAT SYNC / the MASTER tag.
-    var masterIndex: Int? { didSet { for d in decks { d.isMaster = d.index == masterIndex } } }
+    var masterIndex: Int? { didSet { for d in allDecks { d.isMaster = d.index == masterIndex } } }
     /// MIDI CC that drives the MASTER knob, as (status << 8 | cc). Learnable; default guess is channel 7 CC 0x08.
     var jogScale: Double = UserDefaults.standard.object(forKey: "jogScale") as? Double ?? 0.5 {
         didSet {
@@ -504,17 +555,20 @@ import Observation
 
     init() {
         output = AudioOutput(engine: engine)
-        decks = [DeckModel(index: 0, dsp: engine.decks[0]), DeckModel(index: 1, dsp: engine.decks[1])]
+        let dsps = engine.decks
+        allDecks = (0..<4).map { DeckModel(index: $0, dsp: dsps[$0]) }
         mixer = MixerModel(engine.master)
-        decks[0].other = decks[1]
-        decks[1].other = decks[0]
+        allDecks[0].other = allDecks[1]; allDecks[1].other = allDecks[0]
+        allDecks[2].other = allDecks[1]; allDecks[3].other = allDecks[0]
         for d in engine.decks { d.params.pointee.jogScale = jogScale }
-        for d in decks {
+        for d in allDecks {
             d.enrich = { [weak self] t in self?.library.withRekordboxData(t) ?? t }
             d.onPlayed = { [weak self] t, deck in self?.library.markPlayed(t, deck: deck) }
-            d.masterDeck = { [weak self] in self?.masterIndex.map { self!.decks[$0] } }
+            d.masterDeck = { [weak self] in self?.masterIndex.map { self!.allDecks[$0] } }
             d.makeMaster = { [weak self] i in self?.setMaster(i) }
             d.onPadModeSelected = { [weak self] d in self?.sendPadMode(d) }
+            d.sampler = engine.sampler
+            d.notes = engine.notes
         }
 
         midi.onMessage = { [weak self] s, d1, d2 in self?.midiIn(s, d1, d2) }
@@ -525,19 +579,22 @@ import Observation
             if name != nil {
                 self.pickAudioDevice()
                 // The DDJ can't report its pad mode, but it takes one: put it in the app's mode.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.decks.forEach(self.sendPadMode) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.side.forEach { self.sendPadMode(self.allDecks[$0]) } }
             }
         }
-        midi.connect()
-        controllerName = midi.deviceName
+        // snapshots (--snapshot) never touch the DDJ or the audio device: the real app may be playing
+        if !snapshotMode { midi.connect() }
+        controllerName = snapshotMode ? nil : midi.deviceName
         if controllerName != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 guard let self else { return }
-                self.decks.forEach(self.sendPadMode)
+                self.side.forEach { self.sendPadMode(self.allDecks[$0]) }
             }
         }
-        pickAudioDevice()
-        watchAudioDevices()
+        if !snapshotMode {
+            pickAudioDevice()
+            watchAudioDevices()
+        }
         library.restore()
         // Clicking anywhere outside a text field ends editing (e.g. the browser search box).
         clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { e in
@@ -617,7 +674,7 @@ import Observation
 
     func loadSelected(to deck: Int) {
         guard let t = library.selectedTrack else { return }
-        decks[deck].load(t)
+        allDecks[deck].load(t)
     }
 
     /// Double-click: the first deck that is not playing.
@@ -629,7 +686,7 @@ import Observation
 
     func load(url: URL, to deck: Int) {
         let t = library.track(for: url) ?? Track(url: url, title: url.deletingPathExtension().lastPathComponent)
-        decks[deck].load(t)
+        allDecks[deck].load(t)
     }
 
     // MARK: MIDI in (CoreMIDI thread)
@@ -640,8 +697,9 @@ import Observation
         let text = String(format: "%02X %02X %02X", status, d1, d2)
 
         // Time-critical: jog wheels go straight to the audio parameters.
+        let sideIndex = ch == 0 ? engine.master.pointee.sideL : engine.master.pointee.sideR
         if type == 0xB0 && ch <= 1 {
-            let p = engine.decks[Int(ch)].params
+            let p = engine.decks[sideIndex].params
             let delta = Int(d2) - 64
             switch d1 {
             case DDJ400.jogRing, DDJ400.jogPlatter: p.pointee.bendTotal += delta; return
@@ -651,7 +709,8 @@ import Observation
             }
         }
         if (type == 0x90 || type == 0x80) && ch <= 1 && (d1 == DDJ400.jogTouch || d1 == DDJ400.jogTouchShift) {
-            engine.decks[Int(ch)].params.pointee.jogTouched = type == 0x90 && d2 > 0
+            // SHIFT + touch is search, not scratch: the platter must not hold the record
+            engine.decks[sideIndex].params.pointee.jogTouched = d1 == DDJ400.jogTouch && type == 0x90 && d2 > 0
             return
         }
 
@@ -688,7 +747,7 @@ import Observation
         let key = Int(0xB0 | ch) << 8 | Int(cc)
         if key == masterCC { mixer.master = v; return }
         if ch <= 1 {
-            let d = decks[Int(ch)]
+            let d = sideDeck(ch)
             switch cc {
             case DDJ400.tempo: d.setPitchFader((Double(raw) - 8192) / 8192)
             case DDJ400.trim: d.trim = detent(v)
@@ -702,10 +761,9 @@ import Observation
             if cc == DDJ400.beatFxLevel { mixer.filterFreq = v }
         } else if ch == 6 {
             switch cc {
-            case DDJ400.filterCh1: decks[0].eqLow = detent(v)   // FILTER → LOW
-            case DDJ400.filterCh2: decks[1].eqLow = detent(v)
-            case DDJ400.headphoneLevel: mixer.reverbSend = v      // HEADPHONES LEVEL → reverb send
-            case DDJ400.headphoneMix: mixer.cueMix = v
+            case DDJ400.filterCh1: sideDeck(0).eqLow = detent(v)   // FILTER → LOW
+            case DDJ400.filterCh2: sideDeck(1).eqLow = detent(v)
+            case DDJ400.headphoneMix: mixer.reverbSend = v        // HEADPHONES MIX (CUE/MASTER) → reverb send; cue mix is set in the app
             default: break
             }
         }
@@ -713,7 +771,7 @@ import Observation
 
     private func button(ch: UInt8, note: UInt8, on: Bool) {
         if ch <= 1 {
-            let d = decks[Int(ch)]
+            let d = sideDeck(ch)
             switch note {
             case DDJ400.play: if on { d.playPause() }
             case DDJ400.cue: on ? d.cueDown() : d.cueUp()
@@ -732,6 +790,7 @@ import Observation
             case DDJ400.modeHotCue: if on { d.setModeFromDevice(.hotCue) }
             case DDJ400.modeBeatLoop: if on { d.setModeFromDevice(.beatLoop) }
             case DDJ400.modeBeatJump: if on { d.padMode == .beatJump ? d.flipJumpPage() : d.setModeFromDevice(.beatJump) }
+            case DDJ400.modeSampler: if on { d.setModeFromDevice(.sampler) }
             case DDJ400.shiftSync: if on { d.cycleRange() }
             case DDJ400.quantize: if on { d.quantize.toggle() }
             case DDJ400.shift: shift = on
@@ -751,8 +810,8 @@ import Observation
             }
         } else if ch == 6 {
             switch note {
-            case DDJ400.loadDeck1: if on { loadSelected(to: 0) }
-            case DDJ400.loadDeck2: if on { loadSelected(to: 1) }
+            case DDJ400.loadDeck1: if on { loadSelected(to: side[0]) }
+            case DDJ400.loadDeck2: if on { loadSelected(to: side[1]) }
             case DDJ400.browsePress: if on { library.browsePress() }
             case DDJ400.browseShift: if on { library.browseBack() }
             default: break
@@ -760,12 +819,13 @@ import Observation
         } else if ch >= DDJ400.padsDeck1 && ch <= DDJ400.padsDeck2Shift {
             let deck = ch < DDJ400.padsDeck2 ? 0 : 1
             let shifted = ch == DDJ400.padsDeck1Shift || ch == DDJ400.padsDeck2Shift
-            let d = decks[deck]
+            let d = allDecks[side[deck]]
             let pad = Int(note & 0x0F)
             let mode: DeckModel.PadMode?
             switch note & 0xF0 {
             case 0x00: mode = .hotCue
             case 0x20: mode = .beatJump
+            case 0x30: mode = .sampler
             case 0x60: mode = .beatLoop
             default: mode = nil
             }
@@ -783,12 +843,14 @@ import Observation
         case .hotCue: note = DDJ400.modeHotCue
         case .beatLoop: note = DDJ400.modeBeatLoop
         case .beatJump: note = DDJ400.modeBeatJump
+        case .sampler: note = DDJ400.modeSampler
         }
-        midi.send(0x90 | UInt8(d.index), note, 0x7F)
+        guard let s = side.firstIndex(of: d.index) else { return }   // not on the controller now
+        midi.send(0x90 | UInt8(s), note, 0x7F)
     }
 
     func setMaster(_ i: Int) {
-        guard decks[i].hasTrack else { return }
+        guard allDecks[i].hasTrack else { return }
         masterIndex = i
     }
 
@@ -796,7 +858,7 @@ import Observation
     private func updateMaster() {
         let playing = decks.filter { $0.playing && $0.hasTrack }
         if let m = masterIndex {
-            let md = decks[m]
+            let md = allDecks[m]
             if !md.hasTrack {
                 masterIndex = playing.first?.index ?? decks.first { $0.hasTrack }?.index
             } else if !md.playing, let p = playing.first(where: { $0.index != m }) {
@@ -812,13 +874,16 @@ import Observation
     private func tick() {
         updateMaster()
         decks.forEach { $0.tick() }
+        keepAwake(decks.contains { $0.playing })
         guard controllerName != nil else { return }
         blink += 1
         let blinkOn = (blink / 8) % 2 == 0
         led(0x94, DDJ400.beatFxOn, mixer.filterOn)
         led(0x94, DDJ400.beatFxShiftOn, mixer.filterOn)
-        for d in decks {
-            let ch = UInt8(d.index)
+        for (s, i) in side.enumerated() {
+            let d = allDecks[i]
+            let ch = UInt8(s)
+            led(0x90 | ch, DDJ400.vinylMode, true)
             led(0x90 | ch, DDJ400.play, d.playing || (d.hasTrack && !d.playing && blinkOn))
             led(0x90 | ch, DDJ400.cue, d.hasTrack && (d.atCue || (!d.playing && blinkOn)))
             led(0x90 | ch, DDJ400.headphoneCue, d.pfl)
@@ -826,8 +891,9 @@ import Observation
             led(0x90 | ch, DDJ400.loopIn, d.loopActive)
             led(0x90 | ch, DDJ400.loopOut, d.loopActive)
             led(0x90 | ch, DDJ400.reloopExit, d.loopIn != nil && d.loopOut != nil)
-            let padCh = 0x90 | (d.index == 0 ? DDJ400.padsDeck1 : DDJ400.padsDeck2)
+            let padCh = 0x90 | (s == 0 ? DDJ400.padsDeck1 : DDJ400.padsDeck2)
             for i in 0..<8 { led(padCh, UInt8(i), d.hotCues[i] != nil) }
+            for i in 0..<8 { led(padCh, 0x30 + UInt8(i), true) }     // sampler: every slot has a sound
             let loopLen = d.loopActive ? (d.loopOut ?? 0) - (d.loopIn ?? 0) : 0
             for i in 0..<8 {
                 let on = loopLen > 0 && abs(loopLen - DeckModel.loopBeats[i] * (d.beatLength ?? 0.5)) < 0.002
@@ -837,6 +903,18 @@ import Observation
             let db = 20 * log10(max(lvl, 1e-5))
             let vu = UInt8(max(0, min(127, (Double(db) + 42) / 42 * 127)))
             send(0xB0 | ch, DDJ400.vuMeter, vu)
+        }
+    }
+
+    /// While any deck plays, the display (and Mac) must not go to sleep.
+    @ObservationIgnored private var awakeID: IOPMAssertionID = 0
+    private func keepAwake(_ on: Bool) {
+        if on && awakeID == 0 {
+            IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep as CFString,
+                                        IOPMAssertionLevel(kIOPMAssertionLevelOn), "DeckMix is playing" as CFString, &awakeID)
+        } else if !on && awakeID != 0 {
+            IOPMAssertionRelease(awakeID)
+            awakeID = 0
         }
     }
 

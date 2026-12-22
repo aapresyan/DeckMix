@@ -153,7 +153,7 @@ struct XoneFilter {
     var freq = 0.5, reso = 0.3
     var wLP = 1.0, wBP = 0.0, wHP = 0.0
     var wet = 0.0
-    var routed = -1          // where it is running now (0, 1, 2 = master), -1 = nowhere
+    var routed = -1          // where it is running now (deck 0-3, 4 = master), -1 = nowhere
 
     /// Called once per sample with the targets; returns false while the filter is fully out.
     @inline(__always) mutating func step(on: Bool, target: Int, freqT: Double, resoT: Double, mode: Int) -> Bool {
@@ -179,20 +179,25 @@ struct XoneFilter {
         let q = 0.5 * pow(24, reso)                     // 0.5 (no peak) … 12 (singing)
         let k = 1 / q
         let a1 = 1 / (1 + g * (g + k)), a2 = g * a1, a3 = g * a2
-        let drive = 1 - 0.35 * reso                     // keeps the level even as the peak grows
-        let ol = l.tick(xl * drive, a1: a1, a2: a2, a3: a3, k: k)
-        let orr = r.tick(xr * drive, a1: a1, a2: a2, a3: a3, k: k)
+        let ol = l.tick(xl, a1: a1, a2: a2, a3: a3, k: k)
+        let orr = r.tick(xr, a1: a1, a2: a2, a3: a3, k: k)
         let yl = XoneFilter.soft(ol.lp * wLP + ol.bp * wBP + ol.hp * wHP)
         let yr = XoneFilter.soft(orr.lp * wLP + orr.bp * wBP + orr.hp * wHP)
-        xl += (yl - xl) * wet
-        xr += (yr - xr) * wet
+        // At the open end of the knob (LPF fully right, HPF fully left) the sound is the dry signal,
+        // at the same level as with the filter off.
+        let openLP = min(1, max(0, (freq - 0.96) / 0.035))
+        let openHP = min(1, max(0, (0.04 - freq) / 0.035))
+        let mix = wet * (1 - wLP * openLP - wHP * openHP)
+        xl += (yl - xl) * mix
+        xr += (yr - xr) * mix
     }
 
-    /// Gentle analogue-style limit for resonant peaks: clean below 0.8, rounds off above.
+    /// Gentle analogue-style limit for resonant peaks: clean below 0.9 (music near full level
+    /// passes untouched), rounds off above.
     @inline(__always) static func soft(_ y: Double) -> Double {
         let a = abs(y)
-        if a <= 0.8 { return y }
-        let s = 0.8 + 0.2 * tanh((a - 0.8) / 0.2)
+        if a <= 0.9 { return y }
+        let s = 0.9 + 0.1 * tanh((a - 0.9) / 0.1)
         return y < 0 ? -s : s
     }
 }

@@ -146,6 +146,34 @@ enum SortKey: String { case title, artist, album, bpm, key, time, genre }
         return out
     }
 
+    /// Every playlist that holds this file, with its folder path ("Folder › Playlist").
+    func playlists(containing t: Track) -> [(node: PlaylistNode, path: String)] {
+        let path = t.url.path
+        var out: [(PlaylistNode, String)] = []
+        func walk(_ n: PlaylistNode, _ prefix: String) {
+            let name = prefix.isEmpty ? n.name : prefix + " › " + n.name
+            if let kids = n.children { kids.forEach { walk($0, name) }; return }
+            if n.tracks.contains(where: { $0.url.path == path }) { out.append((n, name)) }
+        }
+        roots.forEach { walk($0, "") }
+        return out
+    }
+
+    /// Opens a playlist (unfolding the folders above it) and selects the track in it.
+    func reveal(_ t: Track, in node: PlaylistNode) {
+        var up = parent(of: node.id)
+        while let p = up { expanded.insert(p.id); up = parent(of: p.id) }
+        selectedNodeID = node.id
+        let path = t.url.path
+        DispatchQueue.main.async {
+            self.search = ""
+            self.selectedTrackID = node.tracks.first { $0.url.path == path }?.id
+            self.browseOnPlaylists = false
+            self.browseNodeTick += 1
+            self.browseTick += 1
+        }
+    }
+
     func parent(of id: PlaylistNode.ID) -> PlaylistNode? {
         roots.flatMap { $0.flattened() }.first { $0.children?.contains { $0.id == id } == true }
     }
@@ -260,6 +288,90 @@ enum SortKey: String { case title, artist, album, bpm, key, time, genre }
         if !paths.contains(path) { paths.append(path); defaults.set(paths, forKey: "sources") }
     }
 
+    // MARK: removing tracks
+    // DeckMix never changes the files it imports from (rekordbox's own library least of all): removed
+    // tracks are remembered here and left out each time a source is read.
+
+    /// Files removed from every playlist.
+    private var removedEverywhere: Set<String> {
+        get { Set(defaults.stringArray(forKey: "removedTracks") ?? []) }
+        set { defaults.set(Array(newValue), forKey: "removedTracks") }
+    }
+    /// Files removed from one playlist, by playlist key (source path | folder › playlist).
+    private var removedFrom: [String: [String]] {
+        get { defaults.dictionary(forKey: "removedFromPlaylists") as? [String: [String]] ?? [:] }
+        set { defaults.set(newValue, forKey: "removedFromPlaylists") }
+    }
+    var hasRemovedTracks: Bool { !removedEverywhere.isEmpty || !removedFrom.isEmpty }
+
+    private func key(of node: PlaylistNode) -> String? {
+        var chain = [node]
+        while let up = parent(of: chain[0].id) { chain.insert(up, at: 0) }
+        guard let src = chain[0].sourcePath else { return nil }
+        return src + "|" + chain.dropFirst().map(\.name).joined(separator: " › ")
+    }
+
+    private func applyRemovals(_ root: PlaylistNode) {
+        let all = removedEverywhere, some = removedFrom
+        guard !all.isEmpty || !some.isEmpty, let src = root.sourcePath else { return }
+        func walk(_ n: PlaylistNode, _ names: [String]) {
+            if let kids = n.children { kids.forEach { walk($0, names + [$0.name]) }; return }
+            let gone = all.union(some[src + "|" + names.joined(separator: " › ")] ?? [])
+            if !gone.isEmpty { n.tracks.removeAll { gone.contains($0.url.path) } }
+        }
+        walk(root, [])
+    }
+
+    /// Takes the track out of the open playlist (a folder: out of every playlist in it).
+    func removeFromPlaylist(_ t: Track) {
+        guard let node = selectedNode else { return }
+        let path = t.url.path
+        var map = removedFrom
+        for n in node.flattened() where n.children == nil && n.tracks.contains(where: { $0.url.path == path }) {
+            if let k = key(of: n) { map[k, default: []].append(path) }
+            n.tracks.removeAll { $0.url.path == path }
+        }
+        removedFrom = map
+        afterRemoving(t)
+    }
+
+    /// Takes the track out of every playlist in every library.
+    func removeFromLibrary(_ t: Track) {
+        let path = t.url.path
+        removedEverywhere.insert(path)
+        for r in roots { for n in r.flattened() { n.tracks.removeAll { $0.url.path == path } } }
+        afterRemoving(t)
+    }
+
+    private func afterRemoving(_ t: Track) {
+        let list = visibleTracks
+        if selectedTrackID == t.id || !list.contains(where: { $0.id == selectedTrackID }) {
+            selectedTrackID = list.first?.id
+        }
+        status = "Removed \(t.title)"
+    }
+
+    /// Brings every removed track back.
+    func restoreRemovedTracks() {
+        defaults.removeObject(forKey: "removedTracks")
+        defaults.removeObject(forKey: "removedFromPlaylists")
+        let selectedName = selectedNode?.name
+        for (i, r) in roots.enumerated() {
+            guard let src = r.sourcePath else { continue }
+            let url = URL(fileURLWithPath: src)
+            var isDir: ObjCBool = false
+            FileManager.default.fileExists(atPath: src, isDirectory: &isDir)
+            let fresh: PlaylistNode? = isDir.boolValue ? importFolder(url)
+                : url.pathExtension.lowercased() == "xml" ? RekordboxXML.parse(url) : importM3U(url)
+            guard let fresh else { continue }
+            fresh.sourcePath = src
+            roots[i] = fresh
+            fillMetadata(fresh)
+        }
+        selectedNodeID = roots.flatMap { $0.flattened() }.first { $0.name == selectedName }?.id ?? roots.first?.id
+        status = "Removed tracks are back"
+    }
+
     func removeSource(_ node: PlaylistNode) {
         roots.removeAll { $0.id == node.id }
         if let p = node.sourcePath {
@@ -286,6 +398,7 @@ enum SortKey: String { case title, artist, album, bpm, key, time, genre }
         }
         guard let node else { status = "Could not read \(url.lastPathComponent)"; return }
         node.sourcePath = path
+        applyRemovals(node)
         roots.append(node)
         keepHistoryLast()
         if keep { remember(path) }
@@ -293,6 +406,17 @@ enum SortKey: String { case title, artist, album, bpm, key, time, genre }
         status = "Imported \(url.lastPathComponent): \(count) tracks"
         if selectedNodeID == nil || keep { selectedNodeID = node.id }
         fillMetadata(node)
+    }
+
+    /// Adds folders of music files: each becomes a playlist (subfolders included), read again at every start.
+    func openFolderPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Add music folders"
+        panel.prompt = "Add"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK { panel.urls.forEach { importSource($0) } }
     }
 
     func openImportPanel() {

@@ -56,7 +56,7 @@ enum V {
     static let sky = hex(0x7CE2FE)
     static let violet = hex(0x6E56CF)
     static let teal = hex(0x12A594)
-    static let deck = [hex(0xC9CCCD), hex(0xC9CCCD)]   // decks are neutral
+    static let deck = [hex(0xC9CCCD), hex(0xC9CCCD), hex(0xC9CCCD), hex(0xC9CCCD)]   // decks are neutral
     static let hotCue = [red, cyan, grass, pink, green, orange, indigo, yellow]
 
     static func font(_ size: CGFloat, light: Bool = false) -> Font {

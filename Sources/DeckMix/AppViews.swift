@@ -7,16 +7,16 @@ struct ContentView: View {
         VStack(spacing: 6) {
             TopBar()
             VSection(title: "DECKS", power: nil) {
-                VStack(spacing: V.padding) {
-                    VWell { ZoomWaveform(deck: app.decks[0]) }
-                    VWell { ZoomWaveform(deck: app.decks[1]) }
+                VStack(spacing: app.deckCount == 4 ? 3 : V.padding) {
+                    ForEach(app.decks, id: \.index) { d in VWell { ZoomWaveform(deck: d) } }
                 }
             }
             .frame(height: 176)
             HStack(spacing: 6) {
-                DeckPanel(deck: app.decks[0])
+                // 4 decks: each side shows the deck the controller's side plays now (1 or 3, 2 or 4)
+                DeckPanel(deck: app.allDecks[app.side[0]])
                 MixerPanel(app: app)
-                DeckPanel(deck: app.decks[1])
+                DeckPanel(deck: app.allDecks[app.side[1]])
             }
             .frame(height: DeckPanel.height)   // as tall as the deck controls (a fixed height: measuring it on every change made the app lag)
             LibraryView()
@@ -73,6 +73,20 @@ struct TopBar: View {
                 Image(systemName: "waveform").foregroundStyle(.white)
             }
             .help("Waveform style: \(app.waveStyle.rawValue)")
+            Rectangle().fill(V.labelBg).frame(width: 1, height: 14)
+            Menu {
+                ForEach([2, 4], id: \.self) { n in
+                    Button {
+                        app.deckCount = n
+                    } label: {
+                        if app.deckCount == n { Label("\(n) Decks", systemImage: "checkmark") } else { Text("\(n) Decks") }
+                    }
+                }
+            } label: {
+                Text("\(app.deckCount) DECKS").font(V.font(11)).foregroundStyle(.white)
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .help("2 or 4 decks. With 4, each side of the controller plays one of two decks: switch with the 1 / 3 and 2 / 4 keys on the deck panels.")
             Rectangle().fill(V.labelBg).frame(width: 1, height: 14)
             Menu {
                 ForEach([("Low", 0.25), ("Medium", 0.5), ("High", 1.0)], id: \.1) { item in
@@ -145,9 +159,13 @@ struct LibraryView: View {
                         .foregroundStyle(lib.browseOnPlaylists ? V.primary : V.iconOff)
                     Spacer()
                     Menu {
+                        Button("Add Music Folder…") { lib.openFolderPanel() }
                         Button("Import rekordbox XML / playlist / folder…") { lib.openImportPanel() }
                         Button("Re-read rekordbox library") { lib.refreshFromRekordbox() }
                         Button("Find rekordbox XML") { lib.discoverRekordboxXML() }
+                        Divider()
+                        Button("Restore removed tracks") { lib.restoreRemovedTracks() }
+                            .disabled(!lib.hasRemovedTracks)
                     } label: { Image(systemName: "plus") }
                     .menuStyle(.borderlessButton).fixedSize()
                 }
@@ -201,8 +219,10 @@ struct LibraryView: View {
                     Text(trackCount(lib)).font(V.font(10).monospacedDigit()).foregroundStyle(V.iconOff)
                     Text(lib.status).font(V.font(10)).foregroundStyle(V.iconOff).lineLimit(1)
                     Spacer()
-                    VButton(title: "LOAD 1", width: 72) { app.loadSelected(to: 0) }
-                    VButton(title: "LOAD 2", width: 72) { app.loadSelected(to: 1) }
+                    InPlaylistsMenu(lib: lib, track: lib.selectedTrack)
+                    ForEach(app.decks, id: \.index) { d in
+                        VButton(title: "LOAD \(d.index + 1)", width: app.deckCount == 4 ? 62 : 72) { app.loadSelected(to: d.index) }
+                    }
                 }
                 .padding(.horizontal, 10).frame(height: 26)
                 .padding(.bottom, 6)
@@ -287,13 +307,27 @@ struct LibraryView: View {
             .focused($focus, equals: .tracks)
             .contextMenu(forSelectionType: Track.ID.self) { ids in
                 if let id = ids.first, let t = list.first(where: { $0.id == id }) {
-                    Button("Load to Deck 1") { app.decks[0].load(t) }
-                    Button("Load to Deck 2") { app.decks[1].load(t) }
+                    ForEach(app.decks, id: \.index) { d in
+                        Button("Load to Deck \(d.index + 1)") { d.load(t) }
+                    }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([t.url]) }
+                    let found = lib.playlists(containing: t)
+                    Menu("In Playlists (\(found.count))") {
+                        ForEach(found, id: \.node.id) { f in
+                            Button(f.path) { lib.reveal(t, in: f.node) }
+                        }
+                    }
+                    .disabled(found.isEmpty)
+                    Divider()
+                    Button(lib.selectedNode?.children == nil ? "Remove from Playlist" : "Remove from Playlists in \(lib.selectedNode?.name ?? "")") {
+                        lib.removeFromPlaylist(t)
+                    }
+                    Button("Remove from Library (all playlists)") { lib.removeFromLibrary(t) }
                 }
             } primaryAction: { ids in
                 if let id = ids.first, let t = list.first(where: { $0.id == id }) { app.loadToFreeDeck(t) }
             }
+            .onDeleteCommand { if let t = lib.selectedTrack { lib.removeFromPlaylist(t) } }
             .onChange(of: lib.browseTick) { _, _ in
                 DispatchQueue.main.async { if let id = lib.selectedTrackID { proxy.scrollTo(id) } }
             }
@@ -356,6 +390,8 @@ struct DeckMixApp: App {
             CommandGroup(after: .newItem) {
                 Button("Import rekordbox XML / Playlist / Folder…") { app.library.openImportPanel() }
                     .keyboardShortcut("i")
+                Button("Add Music Folder…") { app.library.openFolderPanel() }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
                 Button("Re-read rekordbox Library") { app.library.refreshFromRekordbox() }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                 Button("Find rekordbox XML") { app.library.discoverRekordboxXML() }
@@ -368,6 +404,32 @@ struct DeckMixApp: App {
 }
 
 /// Playlist tree row; folders open and close with the browse knob or the disclosure arrow.
+/// "IN PLAYLISTS" menu above the track list: every playlist holding the selected track; picking one
+/// opens it with the track selected.
+struct InPlaylistsMenu: View {
+    let lib: Library
+    let track: Track?
+    var body: some View {
+        let found = track.map { lib.playlists(containing: $0) } ?? []
+        Menu {
+            if let track, !found.isEmpty {
+                ForEach(found, id: \.node.id) { f in
+                    Button(f.path) { lib.reveal(track, in: f.node) }
+                }
+            } else {
+                Text(track == nil ? "Select a track first" : "Not in any playlist")
+            }
+        } label: {
+            Text(track == nil ? "IN PLAYLISTS" : "IN PLAYLISTS (\(found.count))")
+                .font(V.font(11)).foregroundStyle(V.primary)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.visible)
+        .frame(width: 150, height: 22)
+        .background(RoundedRectangle(cornerRadius: V.rounding).fill(V.textComponentBg))
+        .help("Playlists that hold the selected track. Pick one to open it with the track selected.")
+    }
+}
+
 struct NodeRow: View {
     let node: PlaylistNode
     @Bindable var lib: Library
@@ -517,13 +579,13 @@ struct ReverbButton: View {
             }
             .contentShape(Rectangle())
         }
-        .help("Reverb: send \(Int(m.reverbSend * 100))% from \(m.filterTarget == .master ? "the master" : "channel " + m.filterTarget.name) (HEADPHONES LEVEL knob, 1 / 2 / MASTER switch) — click for its controls")
+        .help("Reverb: send \(Int(m.reverbSend * 100))% from \(m.filterTarget == .master ? "the master" : "channel " + m.filterTarget.name) (CUE/MASTER knob, 1 / 2 / MASTER switch) — click for its controls")
         .popover(isPresented: $open, arrowEdge: .bottom) { ReverbPanel().environment(app) }
     }
 }
 
 /// The reverb's controls, laid out like a two-row pedal: DECAY · type · modulation · MIX on top,
-/// PRE-DELAY · LOW · HIGH · SHIMMER below, and the SEND the DDJ's HEADPHONES LEVEL knob sets.
+/// PRE-DELAY · LOW · HIGH · SHIMMER below, and the SEND the DDJ's HEADPHONES MIX (CUE/MASTER) knob sets.
 struct ReverbPanel: View {
     @Environment(AppModel.self) private var app
 
@@ -553,7 +615,7 @@ struct ReverbPanel: View {
                 VKnob(value: Bindable(m).reverbSend, label: "SEND", size: 26, defaultValue: 0,
                       readout: "\(Int(m.reverbSend * 100))%", pill: false, sideLabel: 34)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Send: HEADPHONES LEVEL knob")
+                    Text("Send: CUE/MASTER knob")
                     Text("From: \(m.filterTarget == .master ? "MASTER" : "CH " + m.filterTarget.name) (1 / 2 / MASTER switch)")
                 }
                 .font(V.font(10)).foregroundStyle(V.iconOff)

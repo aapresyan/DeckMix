@@ -29,6 +29,7 @@ struct DeckParams {
     var jogTouched = false, vinyl = true
     var jogScale = 0.5             // jog wheel sensitivity (1 = one turn moves 1.8 s)
     var jogTotal = 0, bendTotal = 0, searchTotal = 0   // MIDI ticks
+    var mouseHold = false, mouseScrub = 0.0  // mouse held on the big waveform: stops the record; drag moves it (source frames)
     // written by audio
     var position = 0.0             // source frames
     var meterL: Float = 0, meterR: Float = 0
@@ -36,9 +37,11 @@ struct DeckParams {
 
 struct DeckAudioState {
     var pos = 0.0, rate = 0.0, gate = 0.0
-    var lastSeekSeq = 0, lastJog = 0, lastBend = 0, lastSearch = 0
+    var lastSeekSeq = 0, lastJog = 0, lastBend = 0, lastSearch = 0, lastMouse = 0.0
     var scratchTarget = 0.0, touched = false, nudge = 0.0
     var coasting = false           // released after a fling (backspin): keeps its momentum, then slows
+    var coastRate = 0.0            // playback speed while coasting
+    var handV = 0.0, wheelV = 0.0  // how fast the hand (touched) and the free platter (untouched) turn, as playback speed
     var eq = XoneEQ()
     var lowG = 1.0, highG = 1.0, trimG = 1.0
 }
@@ -47,12 +50,14 @@ struct MasterParams {
     var master = 0.8, cueMix = 0.5, headphones = 0.7
     // filter (BEAT FX section): on, where (0 = ch 1, 1 = ch 2, 2 = master), FREQ, RESO, mode (0 LPF, 1 BPF, 2 HPF)
     var fxOn = false, fxTarget = 2, fxFreq = 1.0, fxReso = 0.3, fxMode = 0
+    /// Decks the controller's left and right side play (4-deck mode: 0 or 2, 1 or 3); the 1 / 2 switch means these.
+    var sideL = 0, sideR = 1
     var fx = XoneFilter()          // audio thread only
     var reverb = ReverbParams()
     var rvW0 = 0.0, rvW1 = 0.0, rvWM = 1.0   // audio thread: smoothed send source (follows fxTarget)
     var meterL: Float = 0, meterR: Float = 0
     // audio-thread smoothing
-    var gA = 1.0, gB = 1.0, gM = 0.8
+    var gA = 1.0, gB = 1.0, gC = 1.0, gD = 1.0, gM = 0.8
 }
 
 final class DeckDSP {
@@ -131,33 +136,57 @@ final class DeckDSP {
         // Jog wheel: 720 ticks per turn, one turn = 1.8 s of audio (33 1/3 rpm).
         let js = p.pointee.jogScale
         let framesPerTick = srcRate * 1.8 / 720 * js
+        // Hand on the platter (vinyl): Medium sensitivity is a real record, one turn = 1.8 s, as in rekordbox
+        let scratchPerTick = srcRate * 1.8 / 720 * js * 2
         let jt = p.pointee.jogTotal, dj = jt - s.pointee.lastJog; s.pointee.lastJog = jt
         let bt = p.pointee.bendTotal, db = bt - s.pointee.lastBend; s.pointee.lastBend = bt
         let qt = p.pointee.searchTotal, dq = qt - s.pointee.lastSearch; s.pointee.lastSearch = qt
-        if dq != 0 { s.pointee.pos = min(max(0, s.pointee.pos + Double(dq) * srcRate * 0.05 * js), total - 1) }
+        let mt = p.pointee.mouseScrub, dm = mt - s.pointee.lastMouse; s.pointee.lastMouse = mt
+        // SHIFT + jog: search through the track; one turn moves through a sixth of it (at least 20 s)
+        if dq != 0 {
+            let perTurn = max(srcRate * 20, total / 6)
+            s.pointee.pos = min(max(0, s.pointee.pos + Double(dq) * perTurn / 720), total - 1)
+            s.pointee.scratchTarget = s.pointee.pos
+            s.pointee.coasting = false
+        }
 
         let playing = p.pointee.playing
         let speed = srcRate / outRate
         var target: Double
         var k = 0.004
         let normalRate = playing ? max(0, 1 + p.pointee.pitch) * speed : 0
-        if p.pointee.jogTouched && p.pointee.vinyl {
+        // hand and platter speed in playback terms, averaged over ~30 ms
+        let av = 1 - exp(-Double(n) / (outRate * 0.03))
+        s.pointee.handV += ((Double(dj) * scratchPerTick + dm) / Double(n) - s.pointee.handV) * av
+        s.pointee.wheelV += (Double(db) * scratchPerTick / Double(n) - s.pointee.wheelV) * av
+        if (p.pointee.jogTouched && p.pointee.vinyl) || p.pointee.mouseHold {
             s.pointee.coasting = false
-            if !s.pointee.touched { s.pointee.touched = true; s.pointee.scratchTarget = s.pointee.pos }
-            s.pointee.scratchTarget += Double(dj) * framesPerTick
+            if !s.pointee.touched { s.pointee.touched = true; s.pointee.scratchTarget = s.pointee.pos; s.pointee.handV = 0 }
+            s.pointee.scratchTarget += Double(dj) * scratchPerTick + dm
             target = (s.pointee.scratchTarget - s.pointee.pos) / Double(n) / 2.5
             target = min(max(target, -6), 6)
             k = 0.01
-        } else if s.pointee.coasting || (s.pointee.touched && abs(s.pointee.rate - normalRate) > 1.2 * speed) {
-            // Backspin / fling: let go of a fast-moving platter and the record keeps going, slowing like a
-            // real deck (about 1 s from a 3x backspin), then the motor brings it back to play speed.
+        } else if s.pointee.coasting || (s.pointee.touched && abs(s.pointee.handV - normalRate) > 2.5 * speed) {
+            // Backspin / fling: let go while your hand is still moving the platter fast and the record keeps
+            // going the way your hand moved it. While the platter itself keeps spinning it carries the record;
+            // after that it slows like a real deck (about 1 s from 3x), then the motor brings back play speed.
+            if !s.pointee.coasting {
+                s.pointee.coasting = true
+                s.pointee.coastRate = min(max(s.pointee.handV, -6), 6)
+            }
             s.pointee.touched = false
-            s.pointee.coasting = true
-            let step = 3.0 * speed * Double(n) / outRate
-            let r = s.pointee.rate
-            target = r < normalRate ? min(normalRate, r + step) : max(normalRate, r - step)
-            k = 0.2
-            if abs(target - normalRate) < 0.001 { s.pointee.coasting = false }
+            var c = s.pointee.coastRate
+            let w = s.pointee.wheelV
+            if (c - normalRate) * (w - normalRate) > 0 && abs(w - normalRate) > abs(c - normalRate) * 0.9 {
+                c = w                                                   // the free platter still spins it
+            } else {
+                let step = 3.0 * speed * Double(n) / outRate
+                c = c < normalRate ? min(normalRate, c + step) : max(normalRate, c - step)
+            }
+            s.pointee.coastRate = c
+            target = c
+            k = 0.05
+            if abs(c - normalRate) < 0.001 { s.pointee.coasting = false }
             s.pointee.nudge = 0
         } else {
             s.pointee.touched = false
@@ -238,11 +267,15 @@ final class MixEngine {
     let master = UnsafeMutablePointer<MasterParams>.allocate(capacity: 1)
     private(set) var outRate: Double
     let reverb: Reverb
+    let sampler: Sampler
+    let notes: NoteSynth
 
     init(outRate: Double = 48_000) {
         self.outRate = outRate
-        decks = [DeckDSP(outRate: outRate), DeckDSP(outRate: outRate)]
+        decks = (0..<4).map { _ in DeckDSP(outRate: outRate) }   // decks 3 and 4 are silent in 2-deck mode
         reverb = Reverb(sampleRate: outRate)
+        sampler = Sampler(sampleRate: outRate)
+        notes = NoteSynth(sampleRate: outRate)
         master.initialize(to: MasterParams())
     }
 
@@ -250,6 +283,8 @@ final class MixEngine {
         outRate = sr
         decks.forEach { $0.setOutputRate(sr) }
         reverb.setSampleRate(sr)
+        sampler.setSampleRate(sr)
+        notes.setSampleRate(sr)
     }
 
     /// Fills up to 4 channels: 1/2 master, 3/4 headphones (DDJ-400 layout).
@@ -263,21 +298,29 @@ final class MixEngine {
     }
 
     private func renderChunk(_ n: Int, offset: Int, channels: [UnsafeMutablePointer<Float>?]) {
-        let d0 = decks[0], d1 = decks[1]
+        let d0 = decks[0], d1 = decks[1], d2 = decks[2], d3 = decks[3]
         d0.render(n, outRate: outRate)
         d1.render(n, outRate: outRate)
+        d2.render(n, outRate: outRate)
+        d3.render(n, outRate: outRate)
         let m = master
         let tA = EQCurve.faderGain(d0.params.pointee.fader)
         let tB = EQCurve.faderGain(d1.params.pointee.fader)
+        let tC = EQCurve.faderGain(d2.params.pointee.fader)
+        let tD = EQCurve.faderGain(d3.params.pointee.fader)
         let tM = m.pointee.master
-        let gA0 = m.pointee.gA, gB0 = m.pointee.gB, gM0 = m.pointee.gM
+        let gA0 = m.pointee.gA, gB0 = m.pointee.gB, gC0 = m.pointee.gC, gD0 = m.pointee.gD, gM0 = m.pointee.gM
         let pflA = d0.params.pointee.pfl, pflB = d1.params.pointee.pfl
+        let pflC = d2.params.pointee.pfl, pflD = d3.params.pointee.pfl
         let mix = m.pointee.cueMix, hp = m.pointee.headphones
         let inv = 1 / Double(n)
         let fxOn = m.pointee.fxOn, fxTarget = m.pointee.fxTarget, fxFreq = m.pointee.fxFreq
         let fxReso = m.pointee.fxReso, fxMode = m.pointee.fxMode, sr = outRate
+        // the 1 / 2 switch picks the deck on the controller's left / right side
+        let sideL = m.pointee.sideL, sideR = m.pointee.sideR
+        let route = fxTarget == 2 ? 4 : (fxTarget == 0 ? sideL : sideR)   // deck index, 4 = master
         var fx = m.pointee.fx
-        let rv = m.pointee.reverb, verb = reverb
+        let rv = m.pointee.reverb, verb = reverb, smp = sampler, syn = notes
         var rvW0 = m.pointee.rvW0, rvW1 = m.pointee.rvW1, rvWM = m.pointee.rvWM
 
         let oL = channels.count > 0 ? channels[0] : nil
@@ -288,23 +331,38 @@ final class MixEngine {
 
         for i in 0..<n {
             let t = Double(i) * inv
-            let gA = gA0 + (tA - gA0) * t, gB = gB0 + (tB - gB0) * t, gM = gM0 + (tM - gM0) * t
+            let gA = gA0 + (tA - gA0) * t, gB = gB0 + (tB - gB0) * t
+            let gC = gC0 + (tC - gC0) * t, gD = gD0 + (tD - gD0) * t, gM = gM0 + (tM - gM0) * t
             var al = Double(d0.outL[i]), ar = Double(d0.outR[i])
             var bl = Double(d1.outL[i]), br = Double(d1.outR[i])
-            let fxRun = fx.step(on: fxOn, target: fxTarget, freqT: fxFreq, resoT: fxReso, mode: fxMode)
-            if fxRun && fx.routed == 0 { fx.process(&al, &ar, sr: sr) }
-            if fxRun && fx.routed == 1 { fx.process(&bl, &br, sr: sr) }
-            var sl = al * gA + bl * gB, sr2 = ar * gA + br * gB
+            var cl3 = Double(d2.outL[i]), cr3 = Double(d2.outR[i])
+            var dl4 = Double(d3.outL[i]), dr4 = Double(d3.outR[i])
+            // `routed` is the switch position (0, 1, 2); `route` the deck it means now
+            let fxRun = fx.step(on: fxOn, target: route, freqT: fxFreq, resoT: fxReso, mode: fxMode)
+            if fxRun {
+                switch fx.routed {
+                case 0: fx.process(&al, &ar, sr: sr)
+                case 1: fx.process(&bl, &br, sr: sr)
+                case 2: fx.process(&cl3, &cr3, sr: sr)
+                case 3: fx.process(&dl4, &dr4, sr: sr)
+                default: break
+                }
+            }
+            let pads = smp.tick() + syn.tick()          // SAMPLER pads (drums right, notes left) play into the master
+            var sl = al * gA + bl * gB + cl3 * gC + dl4 * gD + pads
+            var sr2 = ar * gA + br * gB + cr3 * gC + dr4 * gD + pads
             // send reverb, fed from what the 1 / 2 / MASTER switch picks (glides when switched, no click);
             // it returns into the mix before the master filter, so the filter takes the tails too
             rvW0 += ((fxTarget == 0 ? 1 : 0) - rvW0) * 0.002
             rvW1 += ((fxTarget == 1 ? 1 : 0) - rvW1) * 0.002
             rvWM += ((fxTarget == 2 ? 1 : 0) - rvWM) * 0.002
-            let inL = al * gA * rvW0 + bl * gB * rvW1 + sl * rvWM
-            let inR = ar * gA * rvW0 + br * gB * rvW1 + sr2 * rvWM
+            let lL = sideL == 0 ? al * gA : cl3 * gC, lR = sideL == 0 ? ar * gA : cr3 * gC
+            let rL = sideR == 1 ? bl * gB : dl4 * gD, rR = sideR == 1 ? br * gB : dr4 * gD
+            let inL = lL * rvW0 + rL * rvW1 + sl * rvWM
+            let inR = lR * rvW0 + rR * rvW1 + sr2 * rvWM
             let (wl, wr) = verb.process(inL, inR, rv)
             sl += wl; sr2 += wr
-            if fxRun && fx.routed == 2 { fx.process(&sl, &sr2, sr: sr) }
+            if fxRun && fx.routed == 4 { fx.process(&sl, &sr2, sr: sr) }
             var ml = sl * gM
             var mr = sr2 * gM
             ml = max(-1, min(1, ml)); mr = max(-1, min(1, mr))
@@ -316,13 +374,15 @@ final class MixEngine {
                 var cl = 0.0, cr = 0.0
                 if pflA { cl += al; cr += ar }
                 if pflB { cl += bl; cr += br }
+                if pflC { cl += cl3; cr += cr3 }
+                if pflD { cl += dl4; cr += dr4 }
                 let hl = ((cl * (1 - mix)) + ml * mix) * hp
                 let hr = ((cr * (1 - mix)) + mr * mix) * hp
                 hL?[offset + i] = Float(max(-1, min(1, hl)))
                 hR?[offset + i] = Float(max(-1, min(1, hr)))
             }
         }
-        m.pointee.gA = tA; m.pointee.gB = tB; m.pointee.gM = tM
+        m.pointee.gA = tA; m.pointee.gB = tB; m.pointee.gC = tC; m.pointee.gD = tD; m.pointee.gM = tM
         m.pointee.fx = fx
         m.pointee.rvW0 = rvW0; m.pointee.rvW1 = rvW1; m.pointee.rvWM = rvWM
         let decay = Float(pow(0.5, Double(n) / (outRate * 0.25)))
