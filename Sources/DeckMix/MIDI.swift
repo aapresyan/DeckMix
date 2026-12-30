@@ -1,31 +1,39 @@
 import CoreMIDI
 import Foundation
 
-/// Finds the DDJ-400 among the MIDI ports, reads its messages and sends LED updates back.
+/// Finds the DDJs (one or two) among the MIDI ports, reads their messages and sends LED updates back.
 final class MIDIManager {
     private var client = MIDIClientRef()
     private var inPort = MIDIPortRef()
     private var outPort = MIDIPortRef()
-    private var source: MIDIEndpointRef = 0
-    private(set) var destination: MIDIEndpointRef = 0
-    private(set) var deviceName: String?
-    private var runningStatus: UInt8 = 0
+    /// Up to two controllers. Slot 0 plays decks 1 / 2, slot 1 decks 3 / 4. A controller keeps its slot
+    /// while it is plugged in, so plugging in the other one never moves its decks.
+    private let sources = UnsafeMutablePointer<MIDIEndpointRef>.allocate(capacity: 2)   // read on the MIDI thread
+    private var destinations: [MIDIEndpointRef] = [0, 0]
+    private(set) var names: [String?] = [nil, nil]
+    private var runningStatus: [UInt8] = [0, 0]
 
-    /// Called on the CoreMIDI thread.
-    var onMessage: ((UInt8, UInt8, UInt8) -> Void)?
-    /// Called on the main thread when the controller appears or goes away.
-    var onConnectionChange: ((String?) -> Void)?
+    /// Controller slot and message. Called on the CoreMIDI thread.
+    var onMessage: ((Int, UInt8, UInt8, UInt8) -> Void)?
+    /// Called on the main thread when a controller appears or goes away.
+    var onConnectionChange: (() -> Void)?
+    /// Called on the main thread just before a controller is asked for its knob and fader positions.
+    var onPositionQuery: ((Int) -> Void)?
 
     static let match = ["DDJ-400", "DDJ400", "DDJ"]
 
     init() {
+        sources.initialize(repeating: 0, count: 2)
         MIDIClientCreateWithBlock("DeckMix" as CFString, &client) { [weak self] note in
             if note.pointee.messageID == .msgSetupChanged {
                 DispatchQueue.main.async { self?.connect() }
             }
         }
-        MIDIInputPortCreateWithBlock(client, "DeckMix In" as CFString, &inPort) { [weak self] list, _ in
-            self?.receive(list)
+        MIDIInputPortCreateWithBlock(client, "DeckMix In" as CFString, &inPort) { [weak self] list, ref in
+            guard let self, let ref else { return }
+            let src = MIDIEndpointRef(UInt(bitPattern: ref))
+            guard let unit = (0..<2).first(where: { self.sources[$0] == src }) else { return }
+            self.receive(list, from: unit)
         }
         MIDIOutputPortCreate(client, "DeckMix Out" as CFString, &outPort)
     }
@@ -42,36 +50,72 @@ final class MIDIManager {
         (0..<MIDIGetNumberOfSources()).map { name(MIDIGetSource($0)) }
     }
 
+    private static func id(_ obj: MIDIObjectRef) -> Int32 {
+        var v: Int32 = 0
+        MIDIObjectGetIntegerProperty(obj, kMIDIPropertyUniqueID, &v)
+        return v
+    }
+
+    /// The output that belongs to an input: the same device's, or (without one) the first DDJ output.
+    private static func destination(for source: MIDIEndpointRef) -> MIDIEndpointRef {
+        var entity = MIDIEntityRef()
+        if MIDIEndpointGetEntity(source, &entity) == noErr, MIDIEntityGetNumberOfDestinations(entity) > 0 {
+            return MIDIEntityGetDestination(entity, 0)
+        }
+        return (0..<MIDIGetNumberOfDestinations()).map { MIDIGetDestination($0) }.first { isDDJ($0) } ?? 0
+    }
+
+    private static func isDDJ(_ obj: MIDIObjectRef) -> Bool {
+        let n = name(obj)
+        return match.contains { n.localizedCaseInsensitiveContains($0) }
+    }
+
+    /// Takes in controllers that were plugged in and lets go of those that were unplugged; the others are left alone.
     func connect() {
-        if source != 0 { MIDIPortDisconnectSource(inPort, source); source = 0 }
-        destination = 0
-        var found: String?
-        for i in 0..<MIDIGetNumberOfSources() {
-            let s = MIDIGetSource(i)
-            let n = MIDIManager.name(s)
-            if MIDIManager.match.contains(where: { n.localizedCaseInsensitiveContains($0) }) {
-                MIDIPortConnectSource(inPort, s, nil)
-                source = s; found = n
-                break
-            }
+        let present = (0..<MIDIGetNumberOfSources()).map { MIDIGetSource($0) }.filter { MIDIManager.isDDJ($0) }
+        var changed = false
+        for u in 0..<2 where sources[u] != 0 && !present.contains(sources[u]) {
+            MIDIPortDisconnectSource(inPort, sources[u])
+            sources[u] = 0; destinations[u] = 0; names[u] = nil
+            changed = true
         }
-        for i in 0..<MIDIGetNumberOfDestinations() {
-            let d = MIDIGetDestination(i)
-            let n = MIDIManager.name(d)
-            if MIDIManager.match.contains(where: { n.localizedCaseInsensitiveContains($0) }) { destination = d; break }
+        var new = present.filter { $0 != sources[0] && $0 != sources[1] }
+        if new.count > 1, let first = UserDefaults.standard.object(forKey: "firstController") as? Int,
+           let i = new.firstIndex(where: { Int(MIDIManager.id($0)) == first }) {
+            new.insert(new.remove(at: i), at: 0)
         }
-        if found != deviceName {
-            deviceName = found
-            onConnectionChange?(found)
+        var added: [Int] = []
+        for s in new {
+            guard let u = (0..<2).first(where: { sources[$0] == 0 }) else { break }
+            sources[u] = s
+            destinations[u] = MIDIManager.destination(for: s)
+            names[u] = MIDIManager.name(s)
+            runningStatus[u] = 0
+            MIDIPortConnectSource(inPort, s, UnsafeMutableRawPointer(bitPattern: UInt(s)))
+            added.append(u)
+            changed = true
         }
-        if found != nil {
-            // Ask the DDJ to send the current position of every knob and fader,
-            // so the app matches the hardware without touching each control.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.requestControlPositions() }
+        if changed { onConnectionChange?() }
+        // Ask a new DDJ to send the current position of every knob and fader,
+        // so the app matches the hardware without touching each control.
+        for u in added {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.requestControlPositions(u) }
         }
     }
 
-    private func receive(_ list: UnsafePointer<MIDIPacketList>) {
+    /// CoreMIDI's lasting number for the controller in each slot (0 = none).
+    var ids: [Int] { (0..<2).map { sources[$0] == 0 ? 0 : Int(MIDIManager.id(sources[$0])) } }
+
+    /// Exchanges the two controllers' decks, and remembers which one comes first.
+    func swap() {
+        (sources[0], sources[1]) = (sources[1], sources[0])
+        destinations.swapAt(0, 1); names.swapAt(0, 1); runningStatus.swapAt(0, 1)
+        if sources[0] != 0 { UserDefaults.standard.set(Int(MIDIManager.id(sources[0])), forKey: "firstController") }
+        onConnectionChange?()
+        for u in 0..<2 { requestControlPositions(u) }
+    }
+
+    private func receive(_ list: UnsafePointer<MIDIPacketList>, from unit: Int) {
         for packet in list.unsafeSequence() {
             let len = Int(packet.pointee.length)
             let dataOffset = MemoryLayout<MIDIPacket>.offset(of: \MIDIPacket.data)!
@@ -83,39 +127,36 @@ final class MIDIManager {
                     if status == 0xF0 { while i < len && bytes[i] != 0xF7 { i += 1 } }
                     i += 1; continue
                 }
-                if status & 0x80 != 0 { runningStatus = status; i += 1 } else { status = runningStatus }
+                if status & 0x80 != 0 { runningStatus[unit] = status; i += 1 } else { status = runningStatus[unit] }
                 let type = status & 0xF0
                 let size = (type == 0xC0 || type == 0xD0) ? 1 : 2
                 guard i + size <= len else { break }
                 let d1 = bytes[i], d2 = size == 2 ? bytes[i + 1] : 0
                 i += size
-                onMessage?(status, d1, d2)
+                onMessage?(unit, status, d1, d2)
             }
         }
     }
 
-    static let positionQuery: [UInt8] = [0xF0, 0x00, 0x40, 0x05, 0x00, 0x00, 0x02, 0x06, 0x00, 0x03, 0x01, 0xF7]
+    /// "Report all your positions". Bytes 7 and 8 name the model; a controller ignores another model's request.
+    static func positionQuery(_ name: String) -> [UInt8] {
+        let model: [UInt8] = name.localizedCaseInsensitiveContains("FLX4") ? [0x04, 0x05] : [0x02, 0x06]
+        return [0xF0, 0x00, 0x40, 0x05, 0x00, 0x00] + model + [0x00, 0x03, 0x01, 0xF7]
+    }
 
-    func requestControlPositions() { sendRaw(MIDIManager.positionQuery) }
+    func requestControlPositions(_ unit: Int) {
+        guard destinations[unit] != 0 else { return }
+        onPositionQuery?(unit)
+        send(unit, MIDIManager.positionQuery(names[unit] ?? ""))
+    }
 
-    func sendRaw(_ bytes: [UInt8]) {
-        guard destination != 0 else { return }
+    func send(_ unit: Int, _ bytes: [UInt8]) {
+        guard destinations[unit] != 0 else { return }
         var list = MIDIPacketList()
         withUnsafeMutablePointer(to: &list) { lp in
             let pkt = MIDIPacketListInit(lp)
             _ = MIDIPacketListAdd(lp, MemoryLayout<MIDIPacketList>.size, pkt, 0, bytes.count, bytes)
-            MIDISend(outPort, destination, lp)
-        }
-    }
-
-    func send(_ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
-        guard destination != 0 else { return }
-        var list = MIDIPacketList()
-        let bytes: [UInt8] = [status, d1, d2]
-        withUnsafeMutablePointer(to: &list) { lp in
-            let pkt = MIDIPacketListInit(lp)
-            _ = MIDIPacketListAdd(lp, MemoryLayout<MIDIPacketList>.size, pkt, 0, 3, bytes)
-            MIDISend(outPort, destination, lp)
+            MIDISend(outPort, destinations[unit], lp)
         }
     }
 }
@@ -187,4 +228,15 @@ enum DDJ400 {
     // pad channels
     static let padsDeck1: UInt8 = 7, padsDeck1Shift: UInt8 = 8
     static let padsDeck2: UInt8 = 9, padsDeck2Shift: UInt8 = 10
+}
+
+/// Where the DDJ-FLX4 differs from the DDJ-400; everything else sends the same messages.
+/// Its 0x4D key is 4 BEAT/EXIT instead of RELOOP/EXIT, and its second pad mode key PAD FX1 instead of BEAT LOOP.
+enum FLX4 {
+    static let shiftPlay: UInt8 = 0x0E
+    static let padFX1: UInt8 = 0x1E
+    static let shiftTempo: UInt8 = 0x05        // CC, 14-bit
+    static let shiftBrowse: UInt8 = 0x64       // CC on channel 7, relative
+    static let micLevel: UInt8 = 0x05          // CC on channel 7, 14-bit (heard from the knob; not in rekordbox's map)
+    static let fxSelect: UInt8 = 0x63, fxSelectBack: UInt8 = 0x64
 }

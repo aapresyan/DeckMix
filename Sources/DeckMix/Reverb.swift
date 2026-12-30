@@ -2,11 +2,13 @@ import Foundation
 
 /// Reverb settings, written by the UI / MIDI, read by the audio thread.
 struct ReverbParams {
-    var send = 0.0                 // how much of the mix goes in (DDJ HEADPHONES MIX, CUE/MASTER)
+    var send = 0.0                 // the highest send in use; 0 lets the reverb rest (the sends themselves are applied in the mixer)
     var mix = 0.5                  // how loud the reverb comes back
     var decay = 0.5, predelay = 0.15, low = 0.5, high = 0.5, shimmer = 0.0
-    var type = 0                   // 0 plate, 1 room, 2 spring
+    var type = 0                   // 0 plate, 1 room, 2 spring, 3 hall, 4 echo, 5 ping pong, 6 dub, 7 flanger, 8 phaser
     var mod = 1                    // 0 off, 1 light, 2 deep
+    var time = 0.65                // echo / sweep time knob (see BeatTimes)
+    var beat = 0.5                 // seconds per beat of the track it follows
 }
 
 // MARK: - building blocks
@@ -75,7 +77,7 @@ struct Shelf {
 // MARK: - Reverb
 
 /// A send reverb in the spirit of a modern pedal "reverberator": PLATE (a figure-eight all-pass tank,
-/// dense and bright), ROOM (the same tank made small, with early reflections), SPRING (dispersive
+/// dense and bright), ROOM (the same tank made small, with early reflections), HALL (made larger, longer and darker), SPRING (dispersive
 /// all-pass chains in a feedback loop, the "drip" and boing). MOD wobbles the tank (off / light / deep),
 /// SHIMMER feeds an octave-up copy of the tail back in, so it keeps climbing. LOW / HIGH shape the tail
 /// (in the loop, so they change how long lows and highs ring) and DECAY sets its length.
@@ -135,8 +137,8 @@ final class Reverb {
         k = rate / 29_761
         pre = DelayLine(maxSamples: Int(0.5 * rate) + 8)
         inDiff = [Diffuser(142 * k), Diffuser(107 * k), Diffuser(379 * k), Diffuser(277 * k)]
-        // tank sizes at full (plate) size; the room uses part of them
-        let s: [Double] = [672, 908, 4453, 3720, 4217, 3163, 1800, 2656]
+        // room for the largest tank (the hall); plate and room use part of it
+        let s = [672.0, 908, 4453, 3720, 4217, 3163, 1800, 2656].map { $0 * Self.hallSize }
         apL = Diffuser(s[0] * k, extra: Int(40 * k) + 64); apR = Diffuser(s[1] * k, extra: Int(40 * k) + 64)
         d1L = DelayLine(maxSamples: Int(s[2] * k)); d2L = DelayLine(maxSamples: Int(s[3] * k))
         d1R = DelayLine(maxSamples: Int(s[4] * k)); d2R = DelayLine(maxSamples: Int(s[5] * k))
@@ -149,12 +151,17 @@ final class Reverb {
         toneLow = -1; toneHigh = -1
     }
 
-    /// Lengths for the current type (plate full size, room about 40 %).
+    private static let hallSize = 1.6
+    /// Lengths for the current type (plate full size, room about 40 %, hall 160 %).
     private func setType(_ t: Int) {
-        let scale = t == 1 ? 0.42 : 1.0
+        let scale = t == 1 ? 0.42 : t == 3 ? Self.hallSize : 1.0
         let s: [Double] = [672, 908, 4453, 3720, 4217, 3163, 1800, 2656]
         for i in 0..<8 { len[i] = s[i] * k * scale }
         apL.len = len[0]; apR.len = len[1]; ap2L.len = len[6]; ap2R.len = len[7]
+        // start empty: at another size the old contents would come out as clicks (the caller has faded us out)
+        d1L.clear(); d2L.clear(); d1R.clear(); d2R.clear()
+        apL.line.clear(); apR.line.clear(); ap2L.line.clear(); ap2R.line.clear()
+        fbL = 0; fbR = 0
         curType = t
     }
 
@@ -169,7 +176,7 @@ final class Reverb {
         // pre-delay (glides when turned, so it doesn't click)
         let preT = max(1, p.predelay * 0.5 * sr)
         preD += (preT - preD) * 0.0005
-        let x = (inL + inR) * 0.5 * sendG * sendG
+        let x = (inL + inR) * 0.5
         pre.write(x)
         var v = pre.tapFrac(preD)
         // brick-wall-free input band: a little low cut and high cut so the tail stays clean
@@ -184,7 +191,7 @@ final class Reverb {
         let mL = depth * (1 + sin(lfo)), mR = depth * (1 + cos(lfo))
 
         // tone: HIGH sets the damping in the loop (2.5 – 16 kHz), LOW the bass decay
-        let dampA = 1 - exp(-2 * Double.pi * (2_500 * pow(6.4, p.high)) / sr)
+        let dampA = 1 - exp(-2 * Double.pi * ((p.type == 3 ? 1_700 : 2_500) * pow(6.4, p.high)) / sr)
         let lowMul = 1 + (p.low - 0.5) * 0.6                   // 0.7 … 1.3 per pass on the lows
         let lowA = 1 - exp(-2 * Double.pi * 300 / sr)
         if abs(p.low - toneLow) > 0.002 || abs(p.high - toneHigh) > 0.002 {
@@ -227,7 +234,7 @@ final class Reverb {
         v = inDiff[0].process(v, Self.gIn.0); v = inDiff[1].process(v, Self.gIn.1)
         v = inDiff[2].process(v, Self.gIn.2); v = inDiff[3].process(v, Self.gIn.3)
         // decay → loop gain (plate rings longer than the room)
-        let (gMin, gMax) = room ? (0.25, 0.9) : (0.3, 0.965)
+        let (gMin, gMax) = room ? (0.25, 0.9) : p.type == 3 ? (0.5, 0.95) : (0.3, 0.965)
         let gD = gMin + (gMax - gMin) * pow(p.decay, 0.7)
         let lowCap = 0.975 / gD
 
@@ -253,7 +260,7 @@ final class Reverb {
         fbR = XoneFilter.soft(d2R.tap(Int(len[5])))
 
         // output taps (Dattorro), scaled with the tank
-        let sc = room ? 0.42 : 1.0
+        let sc = room ? 0.42 : p.type == 3 ? Self.hallSize : 1.0
         func t(_ n: Double) -> Int { max(1, Int(n * k * sc)) }
         var yl = d1R.tap(t(266)) + d1R.tap(t(2974)) - ap2R.line.tap(t(1913)) + d2R.tap(t(1996))
             - d1L.tap(t(1990)) - ap2L.line.tap(t(187)) - d2L.tap(t(1066))

@@ -24,32 +24,42 @@ struct Biquad {
         a1 = -2 * c / a0; a2 = (1 - al) / a0
     }
 
-    mutating func setPeaking(_ f: Double, q: Double, db: Double, sr: Double) {
-        let A = pow(10, db / 40), w = 2 * Double.pi * f / sr, c = cos(w), al = sin(w) / (2 * q)
-        let a0 = 1 + al / A
-        b0 = (1 + al * A) / a0; b1 = -2 * c / a0; b2 = (1 - al * A) / a0
-        a1 = -2 * c / a0; a2 = (1 - al / A) / a0
+    /// Band-pass with unity gain at its centre.
+    mutating func setBandpass(_ f: Double, q: Double, sr: Double) {
+        let w = 2 * Double.pi * f / sr, c = cos(w), al = sin(w) / (2 * q), a0 = 1 + al
+        b0 = al / a0; b1 = 0; b2 = -b0
+        a1 = -2 * c / a0; a2 = (1 - al) / a0
+    }
+
+    /// All-pass (the phase two 4th-order Linkwitz-Riley halves add up to, with q = 0.7071).
+    mutating func setAllpass(_ f: Double, q: Double, sr: Double) {
+        let w = 2 * Double.pi * f / sr, c = cos(w), al = sin(w) / (2 * q), a0 = 1 + al
+        b0 = (1 - al) / a0; b1 = -2 * c / a0; b2 = 1
+        a1 = b1; a2 = b0
     }
 }
 
-/// One channel of the Xone:96-style 4-band EQ.
-/// LO and HI are 12 dB/oct (2nd-order Linkwitz-Riley) band splits at 180 Hz and 3 kHz, so they can be
-/// killed completely, like the Xone's full-kill outer bands; the bands sum back flat at the centre detent.
-/// LO MID (350 Hz) and HI MID (1.1 kHz) are wide bells in the middle band, -27 dB to +10 dB.
+/// One channel of the 4-band EQ, with the Xone:96's bands and ranges.
+/// LO MID (350 Hz) and HI MID (1.1 kHz) are bells: a band-pass is added to or taken from the signal, so
+/// the centre of the bell is at exactly the knob's gain and its width stays the same all the way. Cuts take
+/// a wide band out (a real gap, not a notch), boosts are narrower so they don't lift the bass or the top.
+/// LO and HI are then split off at 180 Hz and 3 kHz with 24 dB/oct (4th-order Linkwitz-Riley) filters, so
+/// a killed band is really gone; with every knob at its centre the bands sum back flat.
 struct EQChannel {
-    var lowLP = Biquad(), lowHP = Biquad()      // split at 180 Hz
-    var hiLP = Biquad(), hiHP = Biquad()        // split at 3 kHz
-    var apLP = Biquad(), apHP = Biquad()        // 3 kHz all-pass on the LO band, keeps the sum flat
-    var bellLo = Biquad(), bellHi = Biquad()
+    var cutLo = Biquad(), cutHi = Biquad(), boostLo = Biquad(), boostHi = Biquad()
+    var lowLP1 = Biquad(), lowLP2 = Biquad(), lowHP1 = Biquad(), lowHP2 = Biquad()   // split at 180 Hz
+    var hiLP1 = Biquad(), hiLP2 = Biquad(), hiHP1 = Biquad(), hiHP2 = Biquad()       // split at 3 kHz
+    var align = Biquad()                        // the 3 kHz split's phase, for the LO band: keeps the sum flat
 
-    @inline(__always) mutating func process(_ x: Double, low: Double, high: Double) -> Double {
-        let lo = lowLP.process(x)
-        let rest = -lowHP.process(x)
-        let hi = -hiHP.process(rest)
-        var mid = hiLP.process(rest)
-        mid = bellHi.process(bellLo.process(mid))
-        let loAligned = apLP.process(lo) - apHP.process(lo)
-        return loAligned * low + mid + hi * high
+    @inline(__always) mutating func process(_ x0: Double, low: Double, loMid: Double, hiMid: Double, high: Double) -> Double {
+        let l = loMid - 1, h = hiMid - 1
+        let x1 = x0 + min(l, 0) * cutLo.process(x0) + max(l, 0) * boostLo.process(x0)
+        let x = x1 + min(h, 0) * cutHi.process(x1) + max(h, 0) * boostHi.process(x1)
+        let lo = align.process(lowLP2.process(lowLP1.process(x)))
+        let rest = lowHP2.process(lowHP1.process(x))
+        let mid = hiLP2.process(hiLP1.process(rest))
+        let hi = hiHP2.process(hiHP1.process(rest))
+        return lo * low + mid + hi * high
     }
 }
 
@@ -59,60 +69,40 @@ struct XoneEQ {
     static let loMidFreq = 350.0
     static let hiMidFreq = 1_100.0
     static let highCrossover = 3_000.0
-    static let bellQ = 0.8
+    static let cutQ = 0.4, boostQ = 1.2
 
     var l = EQChannel(), r = EQChannel()
-    var loMidDb = 0.0, hiMidDb = 0.0
-    var sr = 48_000.0
 
-    mutating func setup(sampleRate: Double) {
-        sr = sampleRate
-        let q = 0.5    // critically damped: LP + (-HP) = all-pass (LR2)
+    mutating func setup(sampleRate sr: Double) {
+        let q = 0.5.squareRoot()    // two Butterworth halves in a row = 4th-order Linkwitz-Riley
         var c = EQChannel()
-        c.lowLP.setLowpass(Self.lowCrossover, q: q, sr: sr)
-        c.lowHP.setHighpass(Self.lowCrossover, q: q, sr: sr)
-        c.hiLP.setLowpass(Self.highCrossover, q: q, sr: sr)
-        c.hiHP.setHighpass(Self.highCrossover, q: q, sr: sr)
-        c.apLP = c.hiLP; c.apHP = c.hiHP
-        c.bellLo.setPeaking(Self.loMidFreq, q: Self.bellQ, db: 0, sr: sr)
-        c.bellHi.setPeaking(Self.hiMidFreq, q: Self.bellQ, db: 0, sr: sr)
+        c.cutLo.setBandpass(Self.loMidFreq, q: Self.cutQ, sr: sr)
+        c.cutHi.setBandpass(Self.hiMidFreq, q: Self.cutQ, sr: sr)
+        c.boostLo.setBandpass(Self.loMidFreq, q: Self.boostQ, sr: sr)
+        c.boostHi.setBandpass(Self.hiMidFreq, q: Self.boostQ, sr: sr)
+        c.lowLP1.setLowpass(Self.lowCrossover, q: q, sr: sr); c.lowLP2 = c.lowLP1
+        c.lowHP1.setHighpass(Self.lowCrossover, q: q, sr: sr); c.lowHP2 = c.lowHP1
+        c.hiLP1.setLowpass(Self.highCrossover, q: q, sr: sr); c.hiLP2 = c.hiLP1
+        c.hiHP1.setHighpass(Self.highCrossover, q: q, sr: sr); c.hiHP2 = c.hiHP1
+        c.align.setAllpass(Self.highCrossover, q: q, sr: sr)
         l = c; r = c
-        loMidDb = 0; hiMidDb = 0
-    }
-
-    /// Recomputes bell coefficients (keeps filter state, so no clicks).
-    mutating func setMids(loDb: Double, hiDb: Double) {
-        if abs(loDb - loMidDb) > 0.02 {
-            loMidDb = loDb
-            l.bellLo.setPeaking(Self.loMidFreq, q: Self.bellQ, db: loDb, sr: sr)
-            r.bellLo.b0 = l.bellLo.b0; r.bellLo.b1 = l.bellLo.b1; r.bellLo.b2 = l.bellLo.b2
-            r.bellLo.a1 = l.bellLo.a1; r.bellLo.a2 = l.bellLo.a2
-        }
-        if abs(hiDb - hiMidDb) > 0.02 {
-            hiMidDb = hiDb
-            l.bellHi.setPeaking(Self.hiMidFreq, q: Self.bellQ, db: hiDb, sr: sr)
-            r.bellHi.b0 = l.bellHi.b0; r.bellHi.b1 = l.bellHi.b1; r.bellHi.b2 = l.bellHi.b2
-            r.bellHi.a1 = l.bellHi.a1; r.bellHi.a2 = l.bellHi.a2
-        }
     }
 }
 
-/// Knob position (0...1, centre detent 0.5 = flat) to gain, following the Xone:96's asymmetric EQ.
+/// Knob position (0...1, centre detent 0.5 = flat) to gain. The gain follows the knob in a straight line on
+/// the way down, so every part of the turn does the same amount, and all four knobs feel alike around the
+/// centre. The ranges are the Xone:96's.
 enum EQCurve {
-    static let killBoostDb = 6.0, midBoostDb = 10.0, midCutDb = -27.0
-    /// LO / HI: full kill at 0, flat at centre, +6 dB at full. The cut side is even in dB down to
-    /// -30 dB, and the last few degrees fade out to silence (the "kill").
-    static func killGain(_ v: Double) -> Double {
-        if v >= 0.5 { return pow(10, (killBoostDb * (v - 0.5) / 0.5) / 20) }
-        let t = max(0, v / 0.5)            // 1 at centre, 0 fully left
-        let edge = 0.08
-        if t >= edge { return pow(10, (-30 * (1 - t) / (1 - edge)) / 20) }
-        return pow(10, -30.0 / 20) * (t / edge)
+    static let midBoostDb = 10.0, midCutDb = -27.0
+    /// LO / HI: silent at 0, flat at centre, double (+6 dB) at full, in one straight line.
+    static func killGain(_ v: Double) -> Double { 2 * min(1, max(0, v)) }
+    /// LO MID / HI MID: -27 dB at 0 in a straight line to flat at centre, then evenly in dB to +10 dB.
+    static func midGain(_ v: Double) -> Double {
+        if v >= 0.5 { return pow(10, midBoostDb * (v - 0.5) / 0.5 / 20) }
+        let floor = pow(10, midCutDb / 20)
+        return floor + (1 - floor) * max(0, v) / 0.5
     }
-    /// LO MID / HI MID: -27 dB at 0, flat at centre, +10 dB at full.
-    static func midDb(_ v: Double) -> Double {
-        v >= 0.5 ? midBoostDb * (v - 0.5) / 0.5 : midCutDb * (1 - v / 0.5)
-    }
+    static func midDb(_ v: Double) -> Double { 20 * log10(midGain(v)) }
     /// GAIN: -∞ at 0, unity at centre, +10 dB at full (Xone:96 channel gain).
     static func trimGain(_ v: Double) -> Double {
         if v >= 0.5 { return pow(10, (10 * (v - 0.5) / 0.5) / 20) }
@@ -122,7 +112,7 @@ enum EQCurve {
     static func faderGain(_ v: Double) -> Double { v * v }
     static func dbText(kill v: Double) -> String {
         let g = killGain(v)
-        return g == 0 ? "KILL" : String(format: "%+.1f dB", 20 * log10(g))
+        return g < 0.001 ? "KILL" : String(format: "%+.1f dB", 20 * log10(g))
     }
 }
 
@@ -153,7 +143,7 @@ struct XoneFilter {
     var freq = 0.5, reso = 0.3
     var wLP = 1.0, wBP = 0.0, wHP = 0.0
     var wet = 0.0
-    var routed = -1          // where it is running now (deck 0-3, 4 = master), -1 = nowhere
+    var routed = -1          // 0 = running, -1 = out
 
     /// Called once per sample with the targets; returns false while the filter is fully out.
     @inline(__always) mutating func step(on: Bool, target: Int, freqT: Double, resoT: Double, mode: Int) -> Bool {

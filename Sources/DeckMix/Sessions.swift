@@ -133,6 +133,6 @@ extension Library {
     func removeUSB(_ volume: URL) {
         guard let id = usbNodes.removeValue(forKey: volume.standardizedFileURL.path) else { return }
         roots.removeAll { $0.id == id }
-        if selectedNode == nil { selectedNodeID = roots.first?.id }
+        keepSelections()
     }
 }

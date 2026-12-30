@@ -1,13 +1,17 @@
 # DeckMix
 
-A DJ app for macOS with two or four decks, in the style of rekordbox and made for the Pioneer DDJ-400.
+A DJ app for macOS with two or four decks, in the style of rekordbox and made for the Pioneer DDJ-400
+and DDJ-FLX4, one or both at once.
 It also works with just a mouse and keyboard. Written in Swift and SwiftUI, with its own audio engine.
 
 ## Features
 
 - **Decks:** 2 or 4, with scrolling waveforms (3-band, blue or red), a CUE marker, and beat jumps from 1/32 to 128 beats
-- **DDJ-400:** jog wheel scratching, backspin and track search, performance pads and button lights
-- **Effects:** a filter with resonance and a reverb, each sent to deck 1, deck 2 or the master
+- **Controllers:** jog wheel scratching, backspin and track search, performance pads and button lights on the DDJ-400 and DDJ-FLX4
+- **Two controllers:** each gets two decks and its own side of the screen, with its own browser, filter, effect and headphone cue
+- **EQ:** four bands per deck (LO, LO MID, HI MID, HI), with full kill on LO and HI
+- **Effects:** a filter with resonance, and a send effect: plate, room, spring and hall reverbs, beat-synced echo, ping pong and dub delays, flanger and phaser
+- **Recording:** the whole set as a 24-bit WAV file
 - **Sampler:** 909-style drums on the right deck's pads, and a synth in A minor with octave shift on the left deck's
 - **Library:** import from rekordbox or a rekordbox USB stick, or add your own music folders. Your music files are never changed
 
@@ -16,7 +20,7 @@ It also works with just a mouse and keyboard. Written in Swift and SwiftUI, with
 - macOS 14 (Sonoma) or later
 - Xcode 15+ or the Xcode Command Line Tools (Swift 5.9+): `xcode-select --install`
 - Optional: Python 3 with [pyrekordbox](https://github.com/dylanljones/pyrekordbox) to import a rekordbox library
-- Optional: a Pioneer DDJ-400 (the app also works with mouse and keyboard)
+- Optional: a Pioneer DDJ-400 and/or DDJ-FLX4 (the app also works with mouse and keyboard)
 
 ## Build and run
 
@@ -64,7 +68,7 @@ The app can also run these itself once `tools/.venv` exists. The exported XML fi
 
 | Path | What it is |
 |---|---|
-| `Sources/DeckMix/` | The app: decks, mixer, waveforms, audio engine (`Engine.swift`, `DSP.swift`, `Reverb.swift`, `Sampler.swift`), DDJ-400 MIDI (`MIDI.swift`) |
+| `Sources/DeckMix/` | The app: decks, mixer, waveforms, audio engine (`Engine.swift`, `DSP.swift`, `Reverb.swift`, `SendFX.swift`, `Sampler.swift`, `Recorder.swift`), controller MIDI (`MIDI.swift`) |
 | `Resources/` | App icon and Lato fonts (SIL Open Font License, see `Fonts/FONTS-LICENSE.txt`) |
 | `tools/` | rekordbox / USB import scripts and `make_icon.swift` (redraws the icon) |
 | `build.sh` | Builds `DeckMix.app` |

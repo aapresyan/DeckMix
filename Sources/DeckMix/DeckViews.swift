@@ -6,25 +6,27 @@ struct DeckPanel: View {
     @Environment(AppModel.self) private var app
     @Bindable var deck: DeckModel
     var mirrored = false
+    /// Low panel, two of them above each other (two controllers): the info and time rows without captions.
+    var compact = false
 
     var body: some View {
         let accent = V.deck[deck.index]
         VSection(title: "DECK \(deck.index + 1)", accent: accent, power: deck.playing) {
             HStack(spacing: 8) {
                 if mirrored { tempo }
-                VStack(spacing: 10) {
+                VStack(spacing: compact ? 4 : 10) {
                     infoRow
                     timeRow
                     // CUE/PLAY, the CDJ loop block, the pads in two rows like the DDJ-400, then small SYNC / MASTER / QUANTIZE
                     // Every column starts at the loop names' baseline row and ends level with BEAT JUMP.
                     HStack(alignment: .top, spacing: 16) {
-                        cuePlay.padding(.top, Self.capH + 3)
+                        cuePlay.padding(.top, z.cap + 3)
                         loopBlock
                         padSection
-                        syncColumn.padding(.top, Self.capH + 3)
+                        syncColumn.padding(.top, z.cap + 3)
                     }
-                    .frame(height: Self.bottomH)
-                    .padding(.bottom, 6)          // breathing room under the buttons
+                    .frame(height: z.bottom)
+                    .padding(.bottom, compact ? 2 : 6)          // breathing room under the buttons
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if let m = deck.message {
@@ -55,35 +57,45 @@ struct DeckPanel: View {
         }
     }
 
+    private var art: CGFloat { compact ? 24 : 52 }
+    private var titleText: String {
+        guard let t = deck.track else { return "No track" }
+        return compact && !t.artist.isEmpty ? "\(t.artist) – \(t.title)" : t.title
+    }
+
     private var infoRow: some View {
         HStack(spacing: 6) {
-            if app.deckCount == 4 { sideSwitch }
+            if compact {
+                Text("\(deck.index + 1)").font(V.font(14)).foregroundStyle(.black)
+                    .frame(width: 24, height: 24)
+                    .background(RoundedRectangle(cornerRadius: V.rounding).fill(V.deck[deck.index]))
+            } else if app.deckCount == 4 { sideSwitch }
             VWell(rounding: V.rounding) {
                 Group {
-                    if let t = deck.track { ArtworkView(track: t, size: 52) }
-                    else { Color.clear.frame(width: 52, height: 52) }
+                    if let t = deck.track { ArtworkView(track: t, size: art) }
+                    else { Color.clear.frame(width: art, height: art) }
                 }
             }
-            VReadout(label: deck.track?.artist.isEmpty == false ? deck.track!.artist.uppercased() : "TRACK") {
-                Text(deck.loading ? "Loading…" : (deck.track?.title ?? "No track"))
-                    .font(V.font(16, light: true))
+            VReadout(label: deck.track?.artist.isEmpty == false ? deck.track!.artist.uppercased() : "TRACK", caption: !compact) {
+                Text(deck.loading ? "Loading…" : titleText)
+                    .font(V.font(compact ? 14 : 16, light: true))
                     .padding(.horizontal, 8)
             }
-            VReadout(label: "BPM", valueColor: deck.syncOn ? V.primary : .white) {
+            VReadout(label: "BPM", valueColor: deck.syncOn ? V.primary : .white, caption: !compact) {
                 Text(deck.currentBPM.map { String(format: "%.2f", $0) } ?? "--.--").font(V.font(18, light: true)).monospacedDigit()
             }
             .frame(width: 74)
-            VReadout(label: "KEY") {
+            VReadout(label: "KEY", caption: !compact) {
                 Text(deck.track?.key.isEmpty == false ? deck.track!.key : "--").font(V.font(18, light: true))
             }
             .frame(width: 46)
         }
-        .frame(height: 56)
+        .frame(height: compact ? 24 : 56)
     }
 
     private var timeRow: some View {
         HStack(spacing: 6) {
-            VReadout(label: "REMAIN") {
+            VReadout(label: "REMAIN", caption: !compact) {
                 LiveCanvas(interval: 0.1) { gc, size in
                     let pos = deck.hasTrack ? deck.position : 0
                     gc.readout("-" + clock(deck.duration - pos), size: 18, light: true, color: .white,
@@ -96,9 +108,9 @@ struct DeckPanel: View {
                     hotCueMarkers.frame(height: 8)
                     OverviewWaveform(deck: deck)
                 }
-                .padding(.horizontal, 4).padding(.vertical, 3)
+                .padding(.horizontal, 4).padding(.vertical, compact ? 1 : 3)
             }
-            VReadout(label: "BEAT") {
+            VReadout(label: "BEAT", caption: !compact) {
                 LiveCanvas(interval: 0.1) { gc, size in
                     gc.readout(barBeat(deck.hasTrack ? deck.position : 0), size: 18, light: true, color: .white,
                                in: CGRect(origin: .zero, size: size), minScale: 0.6)
@@ -106,7 +118,7 @@ struct DeckPanel: View {
             }
             .frame(width: 56)
         }
-        .frame(height: 52)
+        .frame(height: compact ? 28 : 52)
     }
 
     private var hotCueMarkers: some View {
@@ -180,14 +192,27 @@ struct DeckPanel: View {
                 }
                 Rectangle().fill(V.labelBg).frame(height: 1)
             }
-            .frame(height: Self.capH, alignment: .top)
-            VStack(spacing: 8) {
-                HStack(spacing: 5) { ForEach(0..<4, id: \.self) { pad($0) } }
-                HStack(spacing: 5) { ForEach(4..<8, id: \.self) { pad($0) } }
+            .frame(height: z.cap, alignment: .top)
+            HStack(spacing: 8) {
+                VStack(spacing: compact ? 5 : 8) {
+                    HStack(spacing: 5) { ForEach(0..<4, id: \.self) { pad($0) } }
+                    HStack(spacing: 5) { ForEach(4..<8, id: \.self) { pad($0) } }
+                }
+                if deck.padMode == .sampler { samplerLevel }
             }
             .frame(maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    /// SAMPLER volume, set here only: the notes on the left decks, the drums on the right ones.
+    private var samplerLevel: some View {
+        let v = deck.playsNotes ? app.noteLevel : app.drumLevel
+        return VKnob(value: deck.playsNotes ? Bindable(app).noteLevel : Bindable(app).drumLevel,
+                     label: "LEVEL", size: compact ? 30 : 34, defaultValue: 0.5,
+                     readout: v < 0.005 ? "OFF" : String(format: "%+.1f", 20 * log10(2 * v)), pill: false)
+            .frame(width: 38)
+            .help("Volume of the \(deck.playsNotes ? "notes" : "drums") — double-click for the normal level")
     }
 
     @ViewBuilder private func pad(_ i: Int) -> some View {
@@ -252,30 +277,30 @@ struct DeckPanel: View {
     /// Loop section laid out like the CDJ-3000X: three rows joined by printed lines that run out to
     /// their section name — IN/CUE · OUT · RELOOP/EXIT → LOOP, 4 · 8 → BEAT LOOP, ◀ BEAT JUMP ▶.
     private var loopBlock: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: z.gap) {
             HStack(spacing: 0) {
                 loopCell("IN/CUE", above: true) {
-                    loopButton("IN", size: 32, ringed: true, lit: deck.loopIn != nil && !deck.loopActive) { deck.setLoopIn() }
+                    loopButton("IN", size: z.ring, ringed: true, lit: deck.loopIn != nil && !deck.loopActive) { deck.setLoopIn() }
                 }
-                link(above: true, size: 32)
+                link(above: true, size: z.ring)
                 loopCell("OUT", above: true) {
-                    loopButton("OUT", size: 32, ringed: true, lit: deck.loopActive) { deck.setLoopOut() }
+                    loopButton("OUT", size: z.ring, ringed: true, lit: deck.loopActive) { deck.setLoopOut() }
                 }
-                link(above: true, size: 32)
+                link(above: true, size: z.ring)
                 loopCell("RELOOP/EXIT", above: true) {
-                    loopButton("", size: 30, ringed: false, dot: true, lit: deck.loopActive) { deck.reloopExit() }
+                    loopButton("", size: z.dot, ringed: false, dot: true, lit: deck.loopActive) { deck.reloopExit() }
                 }
-                section("LOOP", above: true, size: 32)
+                section("LOOP", above: true, size: z.ring)
             }
             HStack(spacing: 0) {
                 loopCell("4", above: false) {
-                    loopButton("◀", size: 26, ringed: false, lit: isLoop(4)) { deck.loopActive ? deck.resizeLoop(0.5) : deck.beatLoop(4) }
+                    loopButton("◀", size: z.beat, ringed: false, lit: isLoop(4)) { deck.loopActive ? deck.resizeLoop(0.5) : deck.beatLoop(4) }
                 }
-                link(above: false, size: 26)
+                link(above: false, size: z.beat)
                 loopCell("8", above: false) {
-                    loopButton("▶", size: 26, ringed: false, lit: isLoop(8)) { deck.loopActive ? deck.resizeLoop(2) : deck.beatLoop(8) }
+                    loopButton("▶", size: z.beat, ringed: false, lit: isLoop(8)) { deck.loopActive ? deck.resizeLoop(2) : deck.beatLoop(8) }
                 }
-                section("BEAT LOOP", above: false, size: 26)
+                section("BEAT LOOP", above: false, size: z.beat)
             }
             HStack(spacing: 6) {
                 square("◀") { deck.beatJump(-4) }
@@ -288,12 +313,19 @@ struct DeckPanel: View {
         .fixedSize()
     }
 
-    private static let capH: CGFloat = 20, tagH: CGFloat = 12   // capH includes the gap under the names
-    /// Height of the button area: the three loop rows (names + IN/OUT, 4/8 + tags, BEAT JUMP) with 10 pt gaps.
-    private static let bottomH: CGFloat = (capH + 3 + 32) + (26 + 3 + tagH) + 24 + 20
+    /// Sizes of the button area; `low` = the two panels above each other with two controllers.
+    private struct Sizes {
+        let cap: CGFloat, tag: CGFloat, ring: CGFloat, dot: CGFloat, beat: CGFloat, jump: CGFloat, gap: CGFloat, big: CGFloat
+        /// The three loop rows: names + IN/OUT, 4/8 + tags, BEAT JUMP.
+        var bottom: CGFloat { (cap + 3 + ring) + (beat + 3 + tag) + jump + 2 * gap }
+        static let normal = Sizes(cap: 20, tag: 12, ring: 32, dot: 30, beat: 26, jump: 24, gap: 10, big: 54)   // cap includes the gap under the names
+        static let low = Sizes(cap: 15, tag: 10, ring: 26, dot: 24, beat: 20, jump: 20, gap: 5, big: 41)
+    }
+    private var z: Sizes { compact ? .low : .normal }
     /// The whole deck panel's height: info row 56, time row 52, the button area, their 10 pt gaps,
     /// 6 pt under the buttons and the section's padding. The deck row uses it as a fixed height.
-    static let height: CGFloat = 56 + 10 + 52 + 10 + bottomH + 6 + 2 * (V.padding + 2)
+    static let height: CGFloat = 56 + 10 + 52 + 10 + Sizes.normal.bottom + 6 + 2 * (V.padding + 2)
+    static let compactHeight: CGFloat = 24 + 4 + 28 + 4 + Sizes.low.bottom + 2 + 2 * (V.padding + 2)
     private static let cellW: CGFloat = 36       // every loop column the same width, so 4 sits under IN and 8 under OUT
     private static let printLine = Color.white.opacity(0.22)
 
@@ -301,13 +333,13 @@ struct DeckPanel: View {
     private func loopCell<B: View>(_ name: String, above: Bool, @ViewBuilder button: () -> B) -> some View {
         VStack(spacing: 3) {
             if above {
-                Text(name).font(V.font(8)).foregroundStyle(V.bodyText).fixedSize().frame(height: Self.capH, alignment: .top)
+                Text(name).font(V.font(8)).foregroundStyle(V.bodyText).fixedSize().frame(height: z.cap, alignment: .top)
                     .offset(y: 2)      // 2 pt closer to the button
             }
             button()
             if !above {
                 Text(name).font(V.font(7)).foregroundStyle(V.bodyText).fixedSize()
-                    .padding(.horizontal, 5).frame(height: Self.tagH)
+                    .padding(.horizontal, 5).frame(height: z.tag)
                     .background(RoundedRectangle(cornerRadius: 2).fill(V.labelBg))
             }
         }
@@ -317,9 +349,9 @@ struct DeckPanel: View {
     /// Printed line between two buttons, level with their centres.
     private func link(above: Bool, size: CGFloat, width: CGFloat = 10) -> some View {
         VStack(spacing: 3) {
-            if above { Color.clear.frame(height: Self.capH) }
+            if above { Color.clear.frame(height: z.cap) }
             Rectangle().fill(Self.printLine).frame(width: width, height: 1).frame(height: size)
-            if !above { Color.clear.frame(height: Self.tagH) }
+            if !above { Color.clear.frame(height: z.tag) }
         }
         .frame(width: width)      // the spacers above/below must not stretch the gap
     }
@@ -327,14 +359,14 @@ struct DeckPanel: View {
     /// Line running out to the section's name, like the printing on the CDJ.
     private func section(_ name: String, above: Bool, size: CGFloat) -> some View {
         VStack(spacing: 3) {
-            if above { Color.clear.frame(width: 0, height: Self.capH) }
+            if above { Color.clear.frame(width: 0, height: z.cap) }
             HStack(spacing: 6) {
                 Rectangle().fill(Self.printLine).frame(width: 16, height: 1)
                 Text(name).font(V.font(8)).foregroundStyle(V.bodyText).fixedSize()
             }
             .frame(height: size)
             .padding(.leading, 0)
-            if !above { Color.clear.frame(width: 0, height: Self.tagH) }
+            if !above { Color.clear.frame(width: 0, height: z.tag) }
         }
         .padding(.leading, 6)
     }
@@ -373,7 +405,7 @@ struct DeckPanel: View {
 
     /// CUE above PLAY/PAUSE, like a CDJ.
     private var cuePlay: some View {
-        VStack(spacing: Self.bottomH - Self.capH - 3 - 108) {
+        VStack(spacing: z.bottom - z.cap - 3 - 2 * z.big) {
             // CUE: lit whenever a track is loaded (whatever PLAY is doing); off and inactive on an empty deck.
             PressButton(down: { deck.cueDown() }, up: { deck.cueUp() }) {
                 big(Text("CUE").font(V.font(11)), color: P.cue, lit: deck.hasTrack)
@@ -416,7 +448,7 @@ struct DeckPanel: View {
     private func square(_ s: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(s).font(V.font(10)).foregroundStyle(V.bodyText)
-                .frame(width: 38, height: 24)
+                .frame(width: 38, height: z.jump)
                 .physical(RoundedRectangle(cornerRadius: V.rounding), base: V.buttonFace, depth: 2.5)
         }
         .buttonStyle(PhysicalButtonStyle())
@@ -438,7 +470,7 @@ struct DeckPanel: View {
     private func big<L: View>(_ label: L, color: Color, lit: Bool) -> some View {
         label
             .foregroundStyle(lit ? color : P.print)
-            .frame(width: 54, height: 54)
+            .frame(width: z.big, height: z.big)
             .overlay(Circle().inset(by: 1).stroke(color.opacity(lit ? 1 : 0), lineWidth: 2))   // same thin lit border as MASTER / QUANTIZE
             .physical(Circle(), base: V.buttonFace, depth: 3.5)
             .glow(color, lit, radius: 2.5)
@@ -504,32 +536,60 @@ struct MixerPanel: View {
     var body: some View {
         VSection(title: "MIXER", power: nil) {
             HStack(alignment: .top, spacing: 4) {
-                // 4 decks: channels 3 1 | 2 4, like a four-channel mixer
-                if app.deckCount == 4 { ChannelStrip(deck: app.allDecks[2]) }
-                ChannelStrip(deck: app.allDecks[0])
+                // two controllers: 1 2 | 3 4, each controller's channels on its side
+                // one with 4 decks: 3 1 | 2 4, like a four-channel mixer
+                let left = app.splitLayout ? [0, 1] : app.deckCount == 4 ? [2, 0] : [0]
+                let right = app.splitLayout ? [2, 3] : app.deckCount == 4 ? [1, 3] : [1]
+                ForEach(left, id: \.self) { ChannelStrip(deck: app.allDecks[$0], tall: app.splitLayout) }
                 masterColumn(app.mixer)
-                ChannelStrip(deck: app.allDecks[1])
-                if app.deckCount == 4 { ChannelStrip(deck: app.allDecks[3]) }
+                ForEach(right, id: \.self) { ChannelStrip(deck: app.allDecks[$0], tall: app.splitLayout) }
             }
         }
         .frame(width: app.deckCount == 4 ? 248 : 152)
+    }
+
+    private func meters(_ decks: [Int]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(decks, id: \.self) { i in
+                let d = app.allDecks[i]
+                XoneMeter(level: { let p = d.p.pointee; return max(p.meterL, p.meterR) }, segments: 16)
+            }
+        }
+    }
+
+    private func pair(_ name: String, _ l: Binding<Double>, _ r: Binding<Double>, _ normal: Double,
+                      _ text: (Double) -> String) -> some View {
+        VStack(spacing: 1) {
+            HStack(spacing: 4) {
+                VKnob(value: l, label: name, size: 20, defaultValue: normal, showName: false)
+                    .help("\(name) on the \(app.controllerNames[0] ?? "left controller"): \(text(l.wrappedValue))")
+                VKnob(value: r, label: name, size: 20, defaultValue: normal, showName: false)
+                    .help("\(name) on the \(app.controllerNames[1] ?? "right controller"): \(text(r.wrappedValue))")
+            }
+            Text(name).font(V.font(9)).foregroundStyle(V.bodyText).fixedSize()
+        }
     }
 
     private func masterColumn(_ m: MixerModel) -> some View {
         VStack(spacing: 4) {
             HStack(spacing: 3) {
                 // channel 1 and channel 2 levels, the dB marks centred between them
-                // the decks each side of the controller plays
-                let l = app.allDecks[app.side[0]], r = app.allDecks[app.side[1]]
-                XoneMeter(level: { let p = l.p.pointee; return max(p.meterL, p.meterR) }, segments: 16)
+                // the decks each side of the controller plays (two controllers: all four)
+                meters(app.splitLayout ? [0, 1] : [app.side[0]])
                 MeterScale(segments: 16).frame(width: 20)
-                XoneMeter(level: { let p = r.p.pointee; return max(p.meterL, p.meterR) }, segments: 16)
+                meters(app.splitLayout ? [2, 3] : [app.side[1]])
             }
             .frame(maxHeight: .infinity)
-            VKnob(value: Bindable(m).cueMix, label: "CUE MIX", size: 22, defaultValue: 0,
-                  readout: m.cueMix < 0.05 ? "CUE" : m.cueMix > 0.95 ? "MASTER" : "\(Int(m.cueMix * 100))%", pill: false, cut: true)
-            VKnob(value: Bindable(m).headphones, label: "PHONES", size: 22, defaultValue: 0.7,
-                  readout: "\(Int(m.headphones * 100))%", pill: false, cut: true)
+            if app.splitLayout {
+                // left knob: the left controller's headphones, right knob: the right one's
+                pair("CUE MIX", Bindable(m).cueMix, Bindable(m).cueMix2, 0) { $0 < 0.05 ? "CUE" : $0 > 0.95 ? "MASTER" : "\(Int($0 * 100))%" }
+                pair("PHONES", Bindable(m).headphones, Bindable(m).headphones2, 0.7) { "\(Int($0 * 100))%" }
+            } else {
+                VKnob(value: Bindable(m).cueMix, label: "CUE MIX", size: 22, defaultValue: 0,
+                      readout: m.cueMix < 0.05 ? "CUE" : m.cueMix > 0.95 ? "MASTER" : "\(Int(m.cueMix * 100))%", pill: false, cut: true)
+                VKnob(value: Bindable(m).headphones, label: "PHONES", size: 22, defaultValue: 0.7,
+                      readout: "\(Int(m.headphones * 100))%", pill: false, cut: true)
+            }
         }
         .frame(width: 44)
     }
@@ -538,20 +598,26 @@ struct MixerPanel: View {
 /// GAIN + Xone:96 4-band EQ + CUE + meter + fader.
 struct ChannelStrip: View {
     @Bindable var deck: DeckModel
+    /// Tall mixer (two controllers): larger, spread-out knobs and a short fader instead of a very long one.
+    var tall = false
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: tall ? 8 : 4) {
             // knobs first, from the top
             VStack(spacing: 2) {
-                VKnob(value: $deck.trim, label: "GAIN", size: 26, bipolar: true,
+                VKnob(value: $deck.trim, label: "GAIN", size: tall ? 30 : 26, bipolar: true,
                       readout: String(format: "%+.1f", 20 * log10(max(EQCurve.trimGain(deck.trim), 1e-6))), pill: false, cut: true)
-                VKnob(value: $deck.eqHigh, label: "HI", size: 26, bipolar: true, killValue: 0,
+                if tall { Spacer(minLength: 0) }
+                VKnob(value: $deck.eqHigh, label: "HI", size: tall ? 30 : 26, bipolar: true, killValue: 0,
                       readout: EQCurve.dbText(kill: deck.eqHigh), pill: false, cut: true)
-                VKnob(value: $deck.eqHiMid, label: "HI MID", size: 26, bipolar: true, killValue: 0,
+                if tall { Spacer(minLength: 0) }
+                VKnob(value: $deck.eqHiMid, label: "HI MID", size: tall ? 30 : 26, bipolar: true, killValue: 0,
                       readout: String(format: "%+.1f", EQCurve.midDb(deck.eqHiMid)), pill: false, cut: true)
-                VKnob(value: $deck.eqLoMid, label: "LO MID", size: 26, bipolar: true, killValue: 0,
+                if tall { Spacer(minLength: 0) }
+                VKnob(value: $deck.eqLoMid, label: "LO MID", size: tall ? 30 : 26, bipolar: true, killValue: 0,
                       readout: String(format: "%+.1f", EQCurve.midDb(deck.eqLoMid)), pill: false, cut: true)
-                VKnob(value: $deck.eqLow, label: "LO", size: 26, bipolar: true, killValue: 0,
+                if tall { Spacer(minLength: 0) }
+                VKnob(value: $deck.eqLow, label: "LO", size: tall ? 30 : 26, bipolar: true, killValue: 0,
                       readout: EQCurve.dbText(kill: deck.eqLow), pill: false, cut: true)
             }
             VButton(title: "CUE", on: deck.pfl, color: V.primary, filled: true, width: 28, height: 18, fontSize: 9, hPad: 0) { deck.pfl.toggle() }
@@ -561,7 +627,7 @@ struct ChannelStrip: View {
                 VSlider(value: $deck.fader, fill: V.primary).padding(.vertical, 4)
             }
             .frame(width: 28)
-            .frame(minHeight: 50, maxHeight: .infinity)
+            .frame(minHeight: 50, maxHeight: tall ? 105 : .infinity)
         }
         .frame(width: 44)
         .trackDrop(deck: deck.index)

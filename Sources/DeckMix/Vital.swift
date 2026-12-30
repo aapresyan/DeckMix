@@ -18,6 +18,7 @@ enum V {
     static let textComponentBg = hex(0x0F1113)
     static let widgetBg = hex(0x08090B)
     static let popupBg = hex(0x0B0D0F)
+    static let rowSelected = Color(white: 0.27)      // selected row in the pane the browse knob is not in
     static let rotaryBody = hex(0x0C0E10)
     static let rotaryBorder = hex(0x2A2E32)
     static let arcUnselected = hex(0x2A2E32)
@@ -97,6 +98,7 @@ struct VWell<Content: View>: View {
 struct VReadout<Value: View>: View {
     let label: String
     var valueColor: Color = .white
+    var caption = true          // false: the value alone, for low rows
     @ViewBuilder var value: () -> Value
     var body: some View {
         VStack(spacing: 0) {
@@ -106,13 +108,15 @@ struct VReadout<Value: View>: View {
                 .minimumScaleFactor(0.6)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(V.textComponentBg)
-            Text(label)
-                .font(V.font(10))
-                .foregroundStyle(V.bodyText)
-                .lineLimit(1).minimumScaleFactor(0.7)
-                .frame(maxWidth: .infinity)
-                .frame(height: 16)
-                .background(V.labelBg)
+            if caption {
+                Text(label)
+                    .font(V.font(10))
+                    .foregroundStyle(V.bodyText)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 16)
+                    .background(V.labelBg)
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: V.rounding))
     }

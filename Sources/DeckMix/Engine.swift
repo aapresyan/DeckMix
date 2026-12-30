@@ -43,18 +43,30 @@ struct DeckAudioState {
     var coastRate = 0.0            // playback speed while coasting
     var handV = 0.0, wheelV = 0.0  // how fast the hand (touched) and the free platter (untouched) turn, as playback speed
     var eq = XoneEQ()
-    var lowG = 1.0, highG = 1.0, trimG = 1.0
+    var lowG = 1.0, loMidG = 1.0, hiMidG = 1.0, highG = 1.0, trimG = 1.0
+}
+
+/// One controller's filter (BEAT FX section) and reverb send, and where its 1 / 2 / MASTER switch sends them.
+struct FxParams {
+    // target: 0 = ch 1, 1 = ch 2, 2 = master (two controllers: both of its own channels); mode: 0 LPF, 1 BPF, 2 HPF
+    var on = false, target = 2, freq = 1.0, reso = 0.3, mode = 0
+    var send = 0.0
+    var verb = ReverbParams()      // the send effect and its settings
 }
 
 struct MasterParams {
     var master = 0.8, cueMix = 0.5, headphones = 0.7
-    // filter (BEAT FX section): on, where (0 = ch 1, 1 = ch 2, 2 = master), FREQ, RESO, mode (0 LPF, 1 BPF, 2 HPF)
-    var fxOn = false, fxTarget = 2, fxFreq = 1.0, fxReso = 0.3, fxMode = 0
+    var cueMix2 = 0.0, headphones2 = 0.7        // the second controller's headphones
+    /// Filter and reverb send of the first (or only) controller and of the second.
+    var fxA = FxParams(), fxB = FxParams()
+    /// Controller (0 / 1) whose audio device carries the master; the other one's gets the master too, and its own headphones.
+    var mainUnit = 0
+    /// Two controllers: the first's effects act on decks 1 / 2 only, the second's on 3 / 4 only.
+    var split = false
     /// Decks the controller's left and right side play (4-deck mode: 0 or 2, 1 or 3); the 1 / 2 switch means these.
     var sideL = 0, sideR = 1
-    var fx = XoneFilter()          // audio thread only
-    var reverb = ReverbParams()
-    var rvW0 = 0.0, rvW1 = 0.0, rvWM = 1.0   // audio thread: smoothed send source (follows fxTarget)
+    /// Deck each jog wheel turns: controller 1 left / right, controller 2 left / right (read on the MIDI thread).
+    var jogDecks = (0, 1, 2, 3)
     var meterL: Float = 0, meterR: Float = 0
     // audio-thread smoothing
     var gA = 1.0, gB = 1.0, gC = 1.0, gD = 1.0, gM = 0.8
@@ -207,7 +219,8 @@ final class DeckDSP {
         let lowT = EQCurve.killGain(p.pointee.eqLow)
         let highT = EQCurve.killGain(p.pointee.eqHigh)
         let trimT = EQCurve.trimGain(p.pointee.trim)
-        s.pointee.eq.setMids(loDb: EQCurve.midDb(p.pointee.eqLoMid), hiDb: EQCurve.midDb(p.pointee.eqHiMid))
+        let loMidT = EQCurve.midGain(p.pointee.eqLoMid)
+        let hiMidT = EQCurve.midGain(p.pointee.eqHiMid)
 
         let loopOn = p.pointee.loopActive
         let ls = p.pointee.loopStart, le = p.pointee.loopEnd
@@ -215,6 +228,7 @@ final class DeckDSP {
 
         var pos = s.pointee.pos, rate = s.pointee.rate, gate = s.pointee.gate
         var lowG = s.pointee.lowG, highG = s.pointee.highG, trimG = s.pointee.trimG
+        var loMidG = s.pointee.loMidG, hiMidG = s.pointee.hiMidG
         var peakL: Float = 0, peakR: Float = 0
         let gs = 0.002
 
@@ -224,6 +238,8 @@ final class DeckDSP {
             gate += (gateT - gate) * 0.003
             lowG += (lowT - lowG) * gs
             highG += (highT - highG) * gs
+            loMidG += (loMidT - loMidG) * gs
+            hiMidG += (hiMidT - hiMidG) * gs
             trimG += (trimT - trimG) * gs
 
             var xl = 0.0, xr = 0.0
@@ -239,8 +255,8 @@ final class DeckDSP {
             if np < 0 { np = 0 } else if np > total - 1 { np = total - 1 }
             pos = np
 
-            let yl = s.pointee.eq.l.process(xl * trimG, low: lowG, high: highG)
-            let yr = s.pointee.eq.r.process(xr * trimG, low: lowG, high: highG)
+            let yl = s.pointee.eq.l.process(xl * trimG, low: lowG, loMid: loMidG, hiMid: hiMidG, high: highG)
+            let yr = s.pointee.eq.r.process(xr * trimG, low: lowG, loMid: loMidG, hiMid: hiMidG, high: highG)
             let fl = Float(yl), fr = Float(yr)
             outL[i] = fl; outR[i] = fr
             peakL = max(peakL, abs(fl)); peakR = max(peakR, abs(fr))
@@ -248,6 +264,7 @@ final class DeckDSP {
 
         s.pointee.pos = pos; s.pointee.rate = rate; s.pointee.gate = gate
         s.pointee.lowG = lowG; s.pointee.highG = highG; s.pointee.trimG = trimG
+        s.pointee.loMidG = loMidG; s.pointee.hiMidG = hiMidG
         p.pointee.position = pos
         let decay = Float(pow(0.5, Double(n) / (outRate * 0.25)))
         p.pointee.meterL = max(peakL, p.pointee.meterL * decay)
@@ -266,28 +283,42 @@ final class MixEngine {
     let decks: [DeckDSP]
     let master = UnsafeMutablePointer<MasterParams>.allocate(capacity: 1)
     private(set) var outRate: Double
-    let reverb: Reverb
+    /// Send effects: the first (or only) controller's, and the second's.
+    let sendA: SendFX, sendB: SendFX
+    /// Audio thread only: a filter for each deck and one for the master, and the reverb send each has now.
+    private let filters = UnsafeMutablePointer<XoneFilter>.allocate(capacity: 5)
+    private let sends = UnsafeMutablePointer<Double>.allocate(capacity: 5)
     let sampler: Sampler
+    let recorder = Recorder()
     let notes: NoteSynth
 
     init(outRate: Double = 48_000) {
         self.outRate = outRate
         decks = (0..<4).map { _ in DeckDSP(outRate: outRate) }   // decks 3 and 4 are silent in 2-deck mode
-        reverb = Reverb(sampleRate: outRate)
+        sendA = SendFX(sampleRate: outRate)
+        sendB = SendFX(sampleRate: outRate)
         sampler = Sampler(sampleRate: outRate)
         notes = NoteSynth(sampleRate: outRate)
         master.initialize(to: MasterParams())
+        filters.initialize(repeating: XoneFilter(), count: 5)
+        sends.initialize(repeating: 0, count: 5)
     }
 
+    /// Called (main thread) before the sample rate changes: a recording can't go on in the same file.
+    var onRateChange: (() -> Void)?
+
     func setOutputRate(_ sr: Double) {
+        if sr != outRate { onRateChange?() }
         outRate = sr
         decks.forEach { $0.setOutputRate(sr) }
-        reverb.setSampleRate(sr)
+        sendA.setSampleRate(sr)
+        sendB.setSampleRate(sr)
         sampler.setSampleRate(sr)
         notes.setSampleRate(sr)
     }
 
-    /// Fills up to 4 channels: 1/2 master, 3/4 headphones (DDJ-400 layout).
+    /// Fills up to 8 channels: 1/2 master, 3/4 headphones (DDJ-400 layout), and with a second controller's
+    /// audio device 5/6 the master again and 7/8 its headphones.
     func render(_ n: Int, channels: [UnsafeMutablePointer<Float>?]) {
         var done = 0
         while done < n {
@@ -312,21 +343,37 @@ final class MixEngine {
         let gA0 = m.pointee.gA, gB0 = m.pointee.gB, gC0 = m.pointee.gC, gD0 = m.pointee.gD, gM0 = m.pointee.gM
         let pflA = d0.params.pointee.pfl, pflB = d1.params.pointee.pfl
         let pflC = d2.params.pointee.pfl, pflD = d3.params.pointee.pfl
-        let mix = m.pointee.cueMix, hp = m.pointee.headphones
+        // each controller's headphones have their own CUE MIX and PHONES (one controller: the first's)
+        let mainSecond = m.pointee.split && m.pointee.mainUnit == 1, otherSecond = m.pointee.split && m.pointee.mainUnit == 0
+        let mix = mainSecond ? m.pointee.cueMix2 : m.pointee.cueMix, hp = mainSecond ? m.pointee.headphones2 : m.pointee.headphones
+        let xMix = otherSecond ? m.pointee.cueMix2 : m.pointee.cueMix, xHp = otherSecond ? m.pointee.headphones2 : m.pointee.headphones
         let inv = 1 / Double(n)
-        let fxOn = m.pointee.fxOn, fxTarget = m.pointee.fxTarget, fxFreq = m.pointee.fxFreq
-        let fxReso = m.pointee.fxReso, fxMode = m.pointee.fxMode, sr = outRate
-        // the 1 / 2 switch picks the deck on the controller's left / right side
+        let sr = outRate, fxs = filters, snd = sends
+        // which controller's effects act on each deck (nil: none now), and on the master
+        let fA = m.pointee.fxA, fB = m.pointee.fxB, split = m.pointee.split
         let sideL = m.pointee.sideL, sideR = m.pointee.sideR
-        let route = fxTarget == 2 ? 4 : (fxTarget == 0 ? sideL : sideR)   // deck index, 4 = master
-        var fx = m.pointee.fx
-        let rv = m.pointee.reverb, verb = reverb, smp = sampler, syn = notes
-        var rvW0 = m.pointee.rvW0, rvW1 = m.pointee.rvW1, rvWM = m.pointee.rvWM
+        func takes(_ d: Int) -> Bool {
+            if split { let t = d < 2 ? fA.target : fB.target; return t == 2 || t == d % 2 }
+            return (fA.target == 0 && d == sideL) || (fA.target == 1 && d == sideR)
+        }
+        let in0 = takes(0), in1 = takes(1), in2 = takes(2), in3 = takes(3), inM = !split && fA.target == 2
+        let fR = split ? fB : fA                     // decks 3 / 4: the second controller's settings
+        var vA = fA.verb, vB = fB.verb
+        vA.send = fA.send; vB.send = split ? fB.send : 0
+        let rec = recorder, recording = recorder.isOn
+        let xA = sendA, xB = sendB, smp = sampler, syn = notes
 
         let oL = channels.count > 0 ? channels[0] : nil
         let oR = channels.count > 1 ? channels[1] : nil
         let hL = channels.count > 2 ? channels[2] : nil
         let hR = channels.count > 3 ? channels[3] : nil
+        let xL = channels.count > 6 ? channels[6] : nil
+        let xR = channels.count > 7 ? channels[7] : nil
+        // the second controller gets the master too: its MASTER CUE button takes it from there, inside the device
+        let yL = channels.count > 4 ? channels[4] : nil
+        let yR = channels.count > 5 ? channels[5] : nil
+        // two controllers: each one's headphones hear the CUEs of its own decks only
+        let own = split && xL != nil, mainFirst = m.pointee.mainUnit == 0
         var pk: Float = 0, pkR: Float = 0
 
         for i in 0..<n {
@@ -337,45 +384,56 @@ final class MixEngine {
             var bl = Double(d1.outL[i]), br = Double(d1.outR[i])
             var cl3 = Double(d2.outL[i]), cr3 = Double(d2.outR[i])
             var dl4 = Double(d3.outL[i]), dr4 = Double(d3.outR[i])
-            // `routed` is the switch position (0, 1, 2); `route` the deck it means now
-            let fxRun = fx.step(on: fxOn, target: route, freqT: fxFreq, resoT: fxReso, mode: fxMode)
-            if fxRun {
-                switch fx.routed {
-                case 0: fx.process(&al, &ar, sr: sr)
-                case 1: fx.process(&bl, &br, sr: sr)
-                case 2: fx.process(&cl3, &cr3, sr: sr)
-                case 3: fx.process(&dl4, &dr4, sr: sr)
-                default: break
-                }
-            }
+            // each deck has its own filter, set by the controller that plays it
+            if fxs[0].step(on: fA.on && in0, target: 0, freqT: fA.freq, resoT: fA.reso, mode: fA.mode) { fxs[0].process(&al, &ar, sr: sr) }
+            if fxs[1].step(on: fA.on && in1, target: 0, freqT: fA.freq, resoT: fA.reso, mode: fA.mode) { fxs[1].process(&bl, &br, sr: sr) }
+            if fxs[2].step(on: fR.on && in2, target: 0, freqT: fR.freq, resoT: fR.reso, mode: fR.mode) { fxs[2].process(&cl3, &cr3, sr: sr) }
+            if fxs[3].step(on: fR.on && in3, target: 0, freqT: fR.freq, resoT: fR.reso, mode: fR.mode) { fxs[3].process(&dl4, &dr4, sr: sr) }
             let pads = smp.tick() + syn.tick()          // SAMPLER pads (drums right, notes left) play into the master
             var sl = al * gA + bl * gB + cl3 * gC + dl4 * gD + pads
             var sr2 = ar * gA + br * gB + cr3 * gC + dr4 * gD + pads
-            // send reverb, fed from what the 1 / 2 / MASTER switch picks (glides when switched, no click);
+            // send reverb, fed from what each controller's switch picks (glides when switched, no click);
             // it returns into the mix before the master filter, so the filter takes the tails too
-            rvW0 += ((fxTarget == 0 ? 1 : 0) - rvW0) * 0.002
-            rvW1 += ((fxTarget == 1 ? 1 : 0) - rvW1) * 0.002
-            rvWM += ((fxTarget == 2 ? 1 : 0) - rvWM) * 0.002
-            let lL = sideL == 0 ? al * gA : cl3 * gC, lR = sideL == 0 ? ar * gA : cr3 * gC
-            let rL = sideR == 1 ? bl * gB : dl4 * gD, rR = sideR == 1 ? br * gB : dr4 * gD
-            let inL = lL * rvW0 + rL * rvW1 + sl * rvWM
-            let inR = lR * rvW0 + rR * rvW1 + sr2 * rvWM
-            let (wl, wr) = verb.process(inL, inR, rv)
+            snd[0] += ((in0 ? fA.send : 0) - snd[0]) * 0.002
+            snd[1] += ((in1 ? fA.send : 0) - snd[1]) * 0.002
+            snd[2] += ((in2 ? fR.send : 0) - snd[2]) * 0.002
+            snd[3] += ((in3 ? fR.send : 0) - snd[3]) * 0.002
+            snd[4] += ((inM ? fA.send : 0) - snd[4]) * 0.002
+            let s0 = snd[0] * snd[0] * gA, s1 = snd[1] * snd[1] * gB, s2 = snd[2] * snd[2] * gC, s3 = snd[3] * snd[3] * gD
+            let s4 = snd[4] * snd[4]
+            // decks 3 / 4 feed the second controller's effect, or with one controller the same as 1 / 2
+            let r2 = cl3 * s2 + dl4 * s3, r3 = cr3 * s2 + dr4 * s3
+            let (wl1, wr1) = xA.process(al * s0 + bl * s1 + (split ? 0 : r2) + sl * s4, ar * s0 + br * s1 + (split ? 0 : r3) + sr2 * s4, vA)
+            let (wl2, wr2) = xB.process(split ? r2 : 0, split ? r3 : 0, vB)
+            let wl = wl1 + wl2, wr = wr1 + wr2
             sl += wl; sr2 += wr
-            if fxRun && fx.routed == 4 { fx.process(&sl, &sr2, sr: sr) }
+            if fxs[4].step(on: fA.on && inM, target: 0, freqT: fA.freq, resoT: fA.reso, mode: fA.mode) { fxs[4].process(&sl, &sr2, sr: sr) }
+            // the recording is taken before the MASTER knob (at its normal 80 %), so turning that down for the room
+            // doesn't make the recording quiet; peaks are rounded off instead of clipped
+            if recording { rec.push(XoneFilter.soft(sl * 0.8), XoneFilter.soft(sr2 * 0.8)) }
             var ml = sl * gM
             var mr = sr2 * gM
             ml = max(-1, min(1, ml)); mr = max(-1, min(1, mr))
             let fl = Float(ml), fr = Float(mr)
             oL?[offset + i] = fl
             oR?[offset + i] = fr
+            yL?[offset + i] = fl
+            yR?[offset + i] = fr
             pk = max(pk, abs(fl)); pkR = max(pkR, abs(fr))
             if hL != nil || hR != nil {
-                var cl = 0.0, cr = 0.0
-                if pflA { cl += al; cr += ar }
-                if pflB { cl += bl; cr += br }
-                if pflC { cl += cl3; cr += cr3 }
-                if pflD { cl += dl4; cr += dr4 }
+                var c1 = 0.0, c1r = 0.0, c2 = 0.0, c2r = 0.0        // cued decks 1 / 2, and 3 / 4
+                if pflA { c1 += al; c1r += ar }
+                if pflB { c1 += bl; c1r += br }
+                if pflC { c2 += cl3; c2r += cr3 }
+                if pflD { c2 += dl4; c2r += dr4 }
+                let cl = own ? (mainFirst ? c1 : c2) : c1 + c2
+                let cr = own ? (mainFirst ? c1r : c2r) : c1r + c2r
+                if let xL, let xR {
+                    let ol = own ? (mainFirst ? c2 : c1) : c1 + c2
+                    let or = own ? (mainFirst ? c2r : c1r) : c1r + c2r
+                    xL[offset + i] = Float(max(-1, min(1, (ol * (1 - xMix) + ml * xMix) * xHp)))
+                    xR[offset + i] = Float(max(-1, min(1, (or * (1 - xMix) + mr * xMix) * xHp)))
+                }
                 let hl = ((cl * (1 - mix)) + ml * mix) * hp
                 let hr = ((cr * (1 - mix)) + mr * mix) * hp
                 hL?[offset + i] = Float(max(-1, min(1, hl)))
@@ -383,8 +441,6 @@ final class MixEngine {
             }
         }
         m.pointee.gA = tA; m.pointee.gB = tB; m.pointee.gC = tC; m.pointee.gD = tD; m.pointee.gM = tM
-        m.pointee.fx = fx
-        m.pointee.rvW0 = rvW0; m.pointee.rvW1 = rvW1; m.pointee.rvWM = rvWM
         let decay = Float(pow(0.5, Double(n) / (outRate * 0.25)))
         m.pointee.meterL = max(pk, m.pointee.meterL * decay)
         m.pointee.meterR = max(pkR, m.pointee.meterR * decay)
@@ -410,9 +466,38 @@ enum AudioDevices {
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
         return ids.compactMap { id in
             let ch = outputChannels(id)
-            guard ch > 0 else { return nil }
+            guard ch > 0, uid(id) != pairUID else { return nil }
             return AudioDevice(id: id, name: name(id), outputChannels: ch)
         }
+    }
+
+    static let pairUID = "com.armen.deckmix.pair"
+
+    /// Joins two devices into one with the channels of both, `a` first and setting the clock, so a single
+    /// callback feeds both in step. Private to DeckMix and gone when it quits.
+    static func makePair(_ a: AudioDevice, _ b: AudioDevice) -> AudioDeviceID? {
+        let main = uid(a.id), other = uid(b.id)
+        guard !main.isEmpty, !other.isEmpty, main != other else { return nil }
+        let desc: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "DeckMix controllers",
+            kAudioAggregateDeviceUIDKey: pairUID,
+            kAudioAggregateDeviceIsPrivateKey: 1,
+            kAudioAggregateDeviceMainSubDeviceKey: main,
+            kAudioAggregateDeviceSubDeviceListKey: [
+                [kAudioSubDeviceUIDKey: main],
+                [kAudioSubDeviceUIDKey: other, kAudioSubDeviceDriftCompensationKey: 1],
+            ],
+        ]
+        var id = AudioDeviceID(0)
+        guard AudioHardwareCreateAggregateDevice(desc as CFDictionary, &id) == noErr, id != 0 else { return nil }
+        // its channels appear a moment later
+        let want = a.outputChannels + b.outputChannels
+        for _ in 0..<50 {
+            if outputChannels(id) >= want { return id }
+            usleep(20_000)
+        }
+        AudioHardwareDestroyAggregateDevice(id)
+        return nil
     }
 
     static func defaultOutput() -> AudioDeviceID {
@@ -432,6 +517,17 @@ enum AudioDevices {
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &name) == noErr, let n = name else { return "Device \(id)" }
         return n.takeRetainedValue() as String
+    }
+
+    /// The device's lasting identifier (its AudioDeviceID changes each time it is plugged in).
+    static func uid(_ id: AudioDeviceID) -> String {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var uid: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &uid) == noErr, let u = uid else { return "" }
+        return u.takeRetainedValue() as String
     }
 
     static func outputChannels(_ id: AudioDeviceID) -> Int {
@@ -470,15 +566,33 @@ final class AudioOutput {
     let engine: MixEngine
     private var unit: AudioUnit?
     private(set) var device: AudioDevice?
+    /// The other controller's device, for its headphones.
+    private(set) var second: AudioDevice?
+    private var pair: AudioDeviceID?
     private(set) var channels = 2
-    private var channelPtrs: [UnsafeMutablePointer<Float>?] = [nil, nil, nil, nil]
+    private var channelPtrs = [UnsafeMutablePointer<Float>?](repeating: nil, count: 8)
 
     init(engine: MixEngine) { self.engine = engine }
 
     var hasHeadphoneOutput: Bool { channels >= 4 }
 
-    func start(_ dev: AudioDevice) throws {
+    func start(_ dev: AudioDevice, second other: AudioDevice? = nil) throws {
         stop()
+        if let other, dev.outputChannels == 4, other.outputChannels == 4 { pair = AudioDevices.makePair(dev, other) }
+        do { try open(dev, pair ?? dev.id, channels: pair != nil ? 8 : min(4, max(2, dev.outputChannels))) } catch {
+            guard pair != nil else { throw error }
+            dropPair()                                // the two don't work together: play on the main one alone
+            try open(dev, dev.id, channels: 4)
+        }
+        second = other                                // also when it failed, so it isn't tried again and again
+    }
+
+    private func dropPair() {
+        if let p = pair { AudioHardwareDestroyAggregateDevice(p) }
+        pair = nil
+    }
+
+    private func open(_ dev: AudioDevice, _ hal: AudioDeviceID, channels count: Int) throws {
         var desc = AudioComponentDescription(componentType: kAudioUnitType_Output,
                                              componentSubType: kAudioUnitSubType_HALOutput,
                                              componentManufacturer: kAudioUnitManufacturer_Apple,
@@ -488,12 +602,12 @@ final class AudioOutput {
         try check(AudioComponentInstanceNew(comp, &u), "new unit")
         guard let unit = u else { throw err("No output unit") }
 
-        var id = dev.id
+        var id = hal
         try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                        &id, UInt32(MemoryLayout<AudioDeviceID>.size)), "set device")
-        AudioDevices.setBufferSize(dev.id, frames: 256)
-        let sr = AudioDevices.sampleRate(dev.id)
-        channels = min(4, max(2, dev.outputChannels))
+        AudioDevices.setBufferSize(hal, frames: 256)
+        let sr = AudioDevices.sampleRate(hal)
+        channels = count
         var fmt = AudioStreamBasicDescription(
             mSampleRate: sr, mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
@@ -519,19 +633,21 @@ final class AudioOutput {
 
     private func render(_ n: Int, _ io: UnsafeMutablePointer<AudioBufferList>) {
         let abl = UnsafeMutableAudioBufferListPointer(io)
-        for c in 0..<4 {
+        for c in 0..<8 {
             channelPtrs[c] = c < abl.count ? abl[c].mData?.assumingMemoryBound(to: Float.self) : nil
         }
         engine.render(n, channels: channelPtrs)
     }
 
     func stop() {
-        guard let unit else { return }
+        second = nil
+        guard let unit else { dropPair(); return }
         AudioOutputUnitStop(unit)
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
         self.unit = nil
         device = nil
+        dropPair()
         Unmanaged.passUnretained(self).release()        // the reference the render callback held
     }
 

@@ -20,6 +20,9 @@ final class Sampler {
     private var fade = [Float](repeating: 1, count: Sampler.count)   // short fade when choked / stopped
     private var fading = [Bool](repeating: false, count: Sampler.count)
     let level: Float = 0.7
+    /// LEVEL knob as a gain (1 = as made), written by the UI; `gain` follows it without clicks.
+    let gainTarget: UnsafeMutablePointer<Float> = { let p = UnsafeMutablePointer<Float>.allocate(capacity: 1); p.initialize(to: 1); return p }()
+    private var gain: Float = 1
 
     init(sampleRate: Double) {
         triggers.initialize(repeating: 0, count: Sampler.count)
@@ -59,7 +62,8 @@ final class Sampler {
             pos[i] = p + 1
             playing[i] = true
         }
-        return Double(out * level)
+        gain += (gainTarget.pointee - gain) * 0.002
+        return Double(out * level * gain)
     }
 }
 
@@ -181,6 +185,9 @@ final class NoteSynth {
     let triggers = UnsafeMutablePointer<Int>.allocate(capacity: NoteSynth.count)
     let octave = UnsafeMutablePointer<Int>.allocate(capacity: 1)
     let level = 0.3
+    /// LEVEL knob as a gain (1 = as made), written by the UI; `gain` follows it without clicks.
+    let gainTarget: UnsafeMutablePointer<Double> = { let p = UnsafeMutablePointer<Double>.allocate(capacity: 1); p.initialize(to: 1); return p }()
+    private var gain = 1.0
 
     private struct Voice {
         var seen = 0, freq = 110.0, p1 = 0.0, p2 = 0.0
@@ -244,6 +251,7 @@ final class NoteSynth {
             out += v2 * v.env
             voices[i] = v
         }
-        return tanh(out * level * 1.5) / 1.5
+        gain += (gainTarget.pointee - gain) * 0.002
+        return tanh(out * level * 1.5) / 1.5 * gain
     }
 }

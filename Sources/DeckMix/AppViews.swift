@@ -4,23 +4,15 @@ struct ContentView: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
+        GeometryReader { g in layout(g.size.height) }
+    }
+
+    private func layout(_ height: CGFloat) -> some View {
         VStack(spacing: 6) {
             TopBar()
-            VSection(title: "DECKS", power: nil) {
-                VStack(spacing: app.deckCount == 4 ? 3 : V.padding) {
-                    ForEach(app.decks, id: \.index) { d in VWell { ZoomWaveform(deck: d) } }
-                }
-            }
-            .frame(height: 176)
-            HStack(spacing: 6) {
-                // 4 decks: each side shows the deck the controller's side plays now (1 or 3, 2 or 4)
-                DeckPanel(deck: app.allDecks[app.side[0]])
-                MixerPanel(app: app)
-                DeckPanel(deck: app.allDecks[app.side[1]])
-            }
-            .frame(height: DeckPanel.height)   // as tall as the deck controls (a fixed height: measuring it on every change made the app lag)
-            LibraryView()
-                .frame(minHeight: 180)
+            DeckArea(windowHeight: height)
+            BrowserArea()
+                .frame(minHeight: app.splitLayout ? 120 : 180)
         }
         .padding(V.padding)
         .background(V.background)
@@ -34,6 +26,126 @@ struct ContentView: View {
     }
 }
 
+/// Waveforms, deck panels and mixer. With two controllers each has its own side: its two decks above
+/// each other, and its mixer channels on that side of the mixer.
+struct DeckArea: View {
+    @Environment(AppModel.self) private var app
+    let windowHeight: CGFloat
+
+    private var deckRowHeight: CGFloat { app.splitLayout ? 24 + 4 + 2 * DeckPanel.compactHeight + 6 : DeckPanel.height }
+    /// Four waveforms share what the window has left with the browser; two are tall enough as they are.
+    private var waveHeight: CGFloat {
+        guard app.deckCount == 4 else { return 176 }
+        let free = windowHeight - deckRowHeight - 2 * V.padding - 22 - 3 * 6
+        // two controllers: 90 pt more goes to the track lists
+        return min(300, max(176, ((free - (app.splitLayout ? 90 : 0)) * 0.56).rounded()))
+    }
+
+    var body: some View {
+        VSection(title: "DECKS", power: nil) {
+            VStack(spacing: app.deckCount == 4 ? 3 : V.padding) {
+                ForEach(app.decks, id: \.index) { d in VWell { ZoomWaveform(deck: d) } }
+            }
+        }
+        .frame(height: waveHeight)
+        // The deck row has a fixed height: measuring it on every change made the app lag.
+        if app.splitLayout {
+            HStack(spacing: 6) {
+                stack(0)
+                MixerPanel(app: app)
+                stack(1)
+            }
+            .frame(height: deckRowHeight)
+        } else {
+            HStack(spacing: 6) {
+                // 4 decks: each side shows the deck the controller's side plays now (1 or 3, 2 or 4)
+                DeckPanel(deck: app.allDecks[app.side[0]])
+                MixerPanel(app: app)
+                DeckPanel(deck: app.allDecks[app.side[1]])
+            }
+            .frame(height: deckRowHeight)
+        }
+    }
+
+    private func stack(_ unit: Int) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                ControllerPicker(unit: unit)
+                Spacer(minLength: 0)
+                FilterControls(unit: unit, compact: true)
+                Rectangle().fill(V.labelBg).frame(width: 1, height: 14)
+                ReverbButton(unit: unit).buttonStyle(.plain)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 24).padding(.bottom, 4)
+            DeckPanel(deck: app.allDecks[unit * 2], compact: true).frame(height: DeckPanel.compactHeight).padding(.bottom, 6)
+            DeckPanel(deck: app.allDecks[unit * 2 + 1], compact: true).frame(height: DeckPanel.compactHeight)
+        }
+    }
+}
+
+/// REC: records the whole mix to a WAV file. Shows the time while it runs.
+struct RecordButton: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        HStack(spacing: 6) {
+            Button { app.toggleRecording() } label: {
+                HStack(spacing: 5) {
+                    Circle().fill(app.recordingTime == nil ? V.iconOff : V.red).frame(width: 9, height: 9)
+                    Text(app.recordingTime.map { String(format: $0 >= 3600 ? "%d:%02d:%02d" : "%2$02d:%3$02d", $0 / 3600, $0 / 60 % 60, $0 % 60) } ?? "REC")
+                        .font(V.font(11)).monospacedDigit().foregroundStyle(app.recordingTime == nil ? V.iconOff : V.red)
+                        .fixedSize()
+                }
+                .contentShape(Rectangle())
+            }
+            .help(app.recordingTime == nil ? "Record the set as a WAV file, in Music › DeckMix Recordings" : "Stop and save the recording")
+            if let e = app.recordingError {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(V.amber).help(e)
+                    .onTapGesture { app.recordingError = nil }
+            }
+        }
+        .contextMenu { Button("Show Recordings") { app.showRecordings() } }
+    }
+}
+
+/// Which controller has this side of the screen; picking the other one exchanges the two.
+struct ControllerPicker: View {
+    @Environment(AppModel.self) private var app
+    let unit: Int
+
+    var body: some View {
+        Menu {
+            ForEach([unit, 1 - unit], id: \.self) { u in
+                Button {
+                    if u != unit { app.swapControllers() }
+                } label: {
+                    let name = "\(app.controllerNames[u] ?? "Controller") (now \(u == 0 ? "left" : "right"))"
+                    if u == unit { Label(name, systemImage: "checkmark") } else { Text(name) }
+                }
+            }
+        } label: {
+            Text(app.controllerNames[unit] ?? "").font(V.font(11)).foregroundStyle(.white)
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .help("The controller for this side. Change it while nothing is playing: volumes and EQs jump to the other controller's knobs.")
+    }
+}
+
+/// One browser, or one per controller side by side.
+struct BrowserArea: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        if app.splitLayout {
+            HStack(spacing: 6) {
+                LibraryView(browser: app.library.browsers[0], decks: Array(app.allDecks[0..<2]), compact: true)
+                LibraryView(browser: app.library.browsers[1], decks: Array(app.allDecks[2..<4]), compact: true)
+            }
+        } else {
+            LibraryView(browser: app.library.browsers[0], decks: app.decks)
+        }
+    }
+}
+
 struct TopBar: View {
     @Environment(AppModel.self) private var app
 
@@ -41,20 +153,37 @@ struct TopBar: View {
         HStack(spacing: 12) {
             HStack(spacing: 6) {
                 Circle().fill(app.controllerName != nil ? V.green : V.red).frame(width: 7, height: 7)
-                Text(app.controllerName.map { "\($0) connected" } ?? "Controller not connected")
-                    .font(V.font(11)).foregroundStyle(V.iconOff)
+                if app.twoControllers {
+                    Menu {
+                        ForEach(0..<2, id: \.self) { u in
+                            Text("\(app.controllerNames[u] ?? ""): decks \(app.deckCount == 4 && u == 1 ? "3 / 4" : "1 / 2")")
+                        }
+                        Divider()
+                        Button("Swap Controllers") { app.swapControllers() }
+                    } label: {
+                        Text("\(app.controllerName ?? "") connected").font(V.font(11)).foregroundStyle(V.iconOff)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                } else {
+                    Text(app.controllerName.map { "\($0) connected" } ?? "Controller not connected")
+                        .font(V.font(11)).foregroundStyle(V.iconOff)
+                }
             }
             .help(app.lastMIDI.isEmpty ? "" : "Last MIDI message: \(app.lastMIDI)")
             Spacer()
-            FilterControls()
-            Rectangle().fill(V.labelBg).frame(width: 1, height: 14)
-            ReverbButton()
+            if !app.splitLayout {              // two controllers: each has these above its decks
+                FilterControls()
+                Rectangle().fill(V.labelBg).frame(width: 1, height: 14)
+                ReverbButton()
+                Rectangle().fill(V.labelBg).frame(width: 1, height: 14)
+            }
+            RecordButton()
             Rectangle().fill(V.labelBg).frame(width: 1, height: 14)
             // master level and MASTER volume, next to the settings
             HMasterMeter(left: { app.engine.master.pointee.meterL }, right: { app.engine.master.pointee.meterR })
             VKnob(value: Bindable(app.mixer).master, label: "MASTER", size: 22, defaultValue: 0.8,
                   readout: "\(Int(app.mixer.master * 100))%", pill: false, showName: false)
-                .help("Master volume: \(Int(app.mixer.master * 100))%")
+                .help("Master volume: \(Int(app.mixer.master * 100))%" + (app.controllerNames[app.masterUnit].map { " (MASTER LEVEL on the \($0))" } ?? ""))
             Rectangle().fill(V.labelBg).frame(width: 1, height: 14)
             if let e = app.audioError {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(V.amber).help(e)
@@ -146,17 +275,26 @@ struct LibraryView: View {
     @Environment(AppModel.self) private var app
     enum Pane { case playlists, tracks, search }
     @FocusState private var focus: Pane?
-    @AppStorage("playlistWidth") private var playlistWidth = 240.0
+    let browser: Browser
+    /// Decks this panel loads.
+    let decks: [DeckModel]
+    /// Half-width panel (two controllers): fewer columns.
+    var compact = false
+    @AppStorage("playlistWidth") private var wideWidth = 240.0
+    @AppStorage("playlistWidthSplit") private var splitWidth = 170.0
+    private var playlistWidth: Double { compact ? splitWidth : wideWidth }
+    private var isFirst: Bool { browser === app.library.browsers[0] }
     @State private var splitStart: Double?
 
     var body: some View {
-        @Bindable var lib = app.library
+        let lib = app.library
+        @Bindable var br = browser
         VSection(title: "BROWSER", power: nil) {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 HStack {
                     Text("PLAYLISTS").font(V.font(10))
-                        .foregroundStyle(lib.browseOnPlaylists ? V.primary : V.iconOff)
+                        .foregroundStyle(browser.browseOnPlaylists ? V.primary : V.iconOff)
                     Spacer()
                     Menu {
                         Button("Add Music Folder…") { lib.openFolderPanel() }
@@ -172,16 +310,16 @@ struct LibraryView: View {
                 .padding(.horizontal, 10).frame(height: 26)
                 .padding(.bottom, 6)
                 ScrollViewReader { proxy in
-                    List(selection: $lib.selectedNodeID) {
-                        ForEach(lib.roots) { NodeRow(node: $0, lib: lib) }
+                    List(selection: $br.selectedNodeID) {
+                        ForEach(lib.roots) { NodeRow(node: $0, lib: lib, browser: browser) }
                     }
                     .focused($focus, equals: .playlists)
                     .listStyle(.sidebar)
                     .scrollContentBackground(.hidden)
                     .background(V.popupBg)
                     .clipShape(RoundedRectangle(cornerRadius: V.rounding))
-                    .onChange(of: lib.browseNodeTick) { _, _ in
-                        DispatchQueue.main.async { if let id = lib.selectedNodeID { proxy.scrollTo(id) } }
+                    .onChange(of: browser.browseNodeTick) { _, _ in
+                        DispatchQueue.main.async { if let id = browser.selectedNodeID { proxy.scrollTo(id) } }
                     }
                 }
             }
@@ -193,34 +331,35 @@ struct LibraryView: View {
                 .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { g in
                         if splitStart == nil { splitStart = playlistWidth }
-                        playlistWidth = min(420, max(160, splitStart! + Double(g.translation.width)))
+                        let w = min(compact ? 300 : 420, max(compact ? 110 : 160, splitStart! + Double(g.translation.width)))
+                        if compact { splitWidth = w } else { wideWidth = w }
                     }
                     .onEnded { _ in splitStart = nil })
 
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    Text("TRACKS").font(V.font(10))
-                        .foregroundStyle(lib.browseOnPlaylists ? V.iconOff : V.primary)
+                    Text("TRACKS").font(V.font(10)).fixedSize()
+                        .foregroundStyle(browser.browseOnPlaylists ? V.iconOff : V.primary)
                     HStack(spacing: 5) {
                         Image(systemName: "magnifyingglass").foregroundStyle(V.iconOff)
-                        TextField("Search in \(lib.selectedNode?.name ?? "library")", text: $lib.search)
+                        TextField("Search in \(browser.selectedNode?.name ?? "library")", text: $br.search)
                             .textFieldStyle(.plain)
                             .focused($focus, equals: .search)
-                            .onExitCommand { lib.search = ""; focus = lib.browseOnPlaylists ? .playlists : .tracks }
-                        if !lib.search.isEmpty {
-                            Button { lib.search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(V.iconOff) }
+                            .onExitCommand { browser.search = ""; focus = browser.browseOnPlaylists ? .playlists : .tracks }
+                        if !browser.search.isEmpty {
+                            Button { browser.search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(V.iconOff) }
                                 .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 7).frame(width: 260, height: 22)
+                    .padding(.horizontal, 7).frame(width: compact ? 130 : 260, height: 22)
                     .background(RoundedRectangle(cornerRadius: V.rounding).fill(V.textComponentBg))
                     .overlay(RoundedRectangle(cornerRadius: V.rounding).stroke(focus == .search ? V.primary : .clear))
-                    Button("") { focus = .search }.keyboardShortcut("f").opacity(0).frame(width: 0)
-                    Text(trackCount(lib)).font(V.font(10).monospacedDigit()).foregroundStyle(V.iconOff)
-                    Text(lib.status).font(V.font(10)).foregroundStyle(V.iconOff).lineLimit(1)
-                    Spacer()
-                    InPlaylistsMenu(lib: lib, track: lib.selectedTrack)
-                    ForEach(app.decks, id: \.index) { d in
+                    if isFirst { Button("") { focus = .search }.keyboardShortcut("f").opacity(0).frame(width: 0) }
+                    Text(trackCount(lib)).font(V.font(10).monospacedDigit()).foregroundStyle(V.iconOff).fixedSize()
+                    if isFirst { Text(lib.status).font(V.font(10)).foregroundStyle(V.iconOff).lineLimit(1).help(lib.status) }
+                    Spacer(minLength: 0)
+                    InPlaylistsMenu(browser: browser, track: browser.selectedTrack, width: compact ? 122 : 150)
+                    ForEach(decks, id: \.index) { d in
                         VButton(title: "LOAD \(d.index + 1)", width: app.deckCount == 4 ? 62 : 72) { app.loadSelected(to: d.index) }
                     }
                 }
@@ -229,49 +368,49 @@ struct LibraryView: View {
                 header
                 tracks(lib)
             }
-            .frame(minWidth: 400)
+            .frame(minWidth: compact ? 300 : 400)
         }
         }
-        .onAppear { focus = lib.browseOnPlaylists ? .playlists : .tracks }
-        .onChange(of: lib.browseOnPlaylists) { _, onPlaylists in focus = onPlaylists ? .playlists : .tracks }
+        .onAppear { if isFirst { focus = browser.browseOnPlaylists ? .playlists : .tracks } }
+        .onChange(of: browser.browseOnPlaylists) { _, onPlaylists in focus = onPlaylists ? .playlists : .tracks }
         .onChange(of: focus) { _, f in
             guard let f, f != .search else { return }
-            if (f == .playlists) != lib.browseOnPlaylists { lib.browseOnPlaylists = f == .playlists }
+            if (f == .playlists) != browser.browseOnPlaylists { browser.browseOnPlaylists = f == .playlists }
         }
-        .onChange(of: lib.selectedNodeID) { _, _ in lib.search = "" }
+        .onChange(of: browser.selectedNodeID) { _, _ in browser.search = "" }
     }
 
     private func trackCount(_ lib: Library) -> String {
-        guard let node = lib.selectedNode else { return "" }
+        guard let node = browser.selectedNode else { return "" }
         let all = lib.tracks(of: node).count
-        let shown = lib.visibleTracks.count
-        return lib.search.isEmpty ? "\(all) tracks" : "\(shown) of \(all)"
+        let shown = browser.visibleTracks.count
+        return browser.search.isEmpty ? "\(all) tracks" : "\(shown) of \(all)"
     }
 
     private var header: some View {
-        let lib = app.library
+        let lib = browser
         return HStack(spacing: 0) {
-            Text("Preview").font(V.font(10)).foregroundStyle(V.iconOff).frame(width: 120, alignment: .leading)
+            Text("Preview").font(V.font(10)).foregroundStyle(V.iconOff).frame(width: TrackRow.previewW(compact) + 10, alignment: .leading)
             Color.clear.frame(width: 34)
             col("Title", .title, nil)
-            col("Artist", .artist, 170)
-            col("Album", .album, 170)
+            col("Artist", .artist, compact ? 120 : 170)
+            if !compact { col("Album", .album, 170) }
             col("BPM", .bpm, 60)
             col("Key", .key, 44)
             col("Time", .time, 50)
-            col("Genre", .genre, 120)
+            if !compact { col("Genre", .genre, 120) }
         }
         .padding(.horizontal, 16)
         .frame(height: 20)
         .background(V.labelBg)
         .clipShape(RoundedRectangle(cornerRadius: V.rounding))
         .overlay(alignment: .trailing) {
-            if lib.browseOnPlaylists { EmptyView() }
+            if browser.browseOnPlaylists { EmptyView() }
         }
     }
 
     private func col(_ title: String, _ key: SortKey, _ width: CGFloat?) -> some View {
-        let lib = app.library
+        let lib = browser
         let arrow = lib.sortKey == key ? (lib.ascending ? " ▲" : " ▼") : ""
         return Text(title + arrow)
             .font(V.font(10)).foregroundStyle(V.iconOff)
@@ -282,18 +421,19 @@ struct LibraryView: View {
     }
 
     private func tracks(_ lib: Library) -> some View {
-        @Bindable var lib = lib
-        let list = lib.visibleTracks
+        @Bindable var br = browser
+        let list = browser.visibleTracks
         return ScrollViewReader { proxy in
-            List(selection: $lib.selectedTrackID) {
+            List(selection: $br.selectedTrackID) {
                 ForEach(list) { t in
-                    TrackRow(track: t, loadedOn: app.decks.firstIndex { $0.track?.url == t.url },
+                    TrackRow(track: t, compact: compact, loadedOn: app.decks.firstIndex { $0.track?.url == t.url },
                              played: lib.isPlayed(t))
                         .tag(t.id)
                         .id(t.id)
+                        .listRowBackground(RowSelection(on: browser.selectedTrackID == t.id, active: !browser.browseOnPlaylists))
                         .itemProvider {
                             DragSource.url = t.url
-                            DispatchQueue.main.async { lib.selectedTrackID = t.id }   // dragging selects the row first
+                            DispatchQueue.main.async { browser.selectedTrackID = t.id }   // dragging selects the row first
                             let p = NSItemProvider(object: t.url as NSURL)
                             p.suggestedName = t.title
                             return p
@@ -314,22 +454,22 @@ struct LibraryView: View {
                     let found = lib.playlists(containing: t)
                     Menu("In Playlists (\(found.count))") {
                         ForEach(found, id: \.node.id) { f in
-                            Button(f.path) { lib.reveal(t, in: f.node) }
+                            Button(f.path) { browser.reveal(t, in: f.node) }
                         }
                     }
                     .disabled(found.isEmpty)
                     Divider()
-                    Button(lib.selectedNode?.children == nil ? "Remove from Playlist" : "Remove from Playlists in \(lib.selectedNode?.name ?? "")") {
-                        lib.removeFromPlaylist(t)
+                    Button(browser.selectedNode?.children == nil ? "Remove from Playlist" : "Remove from Playlists in \(browser.selectedNode?.name ?? "")") {
+                        lib.removeFromPlaylist(t, in: browser.selectedNode)
                     }
                     Button("Remove from Library (all playlists)") { lib.removeFromLibrary(t) }
                 }
             } primaryAction: { ids in
-                if let id = ids.first, let t = list.first(where: { $0.id == id }) { app.loadToFreeDeck(t) }
+                if let id = ids.first, let t = list.first(where: { $0.id == id }) { app.loadToFreeDeck(t, among: decks) }
             }
-            .onDeleteCommand { if let t = lib.selectedTrack { lib.removeFromPlaylist(t) } }
-            .onChange(of: lib.browseTick) { _, _ in
-                DispatchQueue.main.async { if let id = lib.selectedTrackID { proxy.scrollTo(id) } }
+            .onDeleteCommand { if let t = browser.selectedTrack { lib.removeFromPlaylist(t, in: browser.selectedNode) } }
+            .onChange(of: browser.browseTick) { _, _ in
+                DispatchQueue.main.async { if let id = browser.selectedTrackID { proxy.scrollTo(id) } }
             }
             .overlay {
                 if list.isEmpty {
@@ -344,13 +484,28 @@ struct LibraryView: View {
     }
 }
 
+/// The selected row's colour. Drawn here because macOS colours it only in the one list with the keyboard focus,
+/// and with two controllers each side has its own selection: main colour in the pane the browse knob is in, else grey.
+struct RowSelection: View {
+    let on: Bool
+    let active: Bool
+    var inset: CGFloat = 0
+    var body: some View {
+        RoundedRectangle(cornerRadius: V.rounding)
+            .fill(on ? (active ? V.primary : V.rowSelected) : V.popupBg)
+            .padding(.horizontal, inset)
+    }
+}
+
 struct TrackRow: View {
     let track: Track
+    var compact = false
     let loadedOn: Int?
     var played = false
+    static func previewW(_ compact: Bool) -> CGFloat { compact ? 80 : 110 }
     var body: some View {
         HStack(spacing: 0) {
-            WavePreview(track: track).frame(width: 110, height: 20).padding(.trailing, 10)
+            WavePreview(track: track).frame(width: Self.previewW(compact), height: 20).padding(.trailing, 10)
             ArtworkView(track: track, size: 26).padding(.trailing, 8)
             HStack(spacing: 5) {
                 if let d = loadedOn {
@@ -365,12 +520,12 @@ struct TrackRow: View {
                 Text(track.title).lineLimit(1).opacity(played ? 0.5 : 1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text(track.artist).lineLimit(1).frame(width: 170, alignment: .leading).foregroundStyle(V.iconOff)
-            Text(track.album).lineLimit(1).frame(width: 170, alignment: .leading).foregroundStyle(V.iconOff)
+            Text(track.artist).lineLimit(1).frame(width: compact ? 120 : 170, alignment: .leading).foregroundStyle(V.iconOff)
+            if !compact { Text(track.album).lineLimit(1).frame(width: 170, alignment: .leading).foregroundStyle(V.iconOff) }
             Text(track.bpmText).frame(width: 60, alignment: .leading).monospacedDigit()
             Text(track.key).frame(width: 44, alignment: .leading)
             Text(track.timeText).frame(width: 50, alignment: .leading).monospacedDigit()
-            Text(track.genre).lineLimit(1).frame(width: 120, alignment: .leading).foregroundStyle(V.iconOff)
+            if !compact { Text(track.genre).lineLimit(1).frame(width: 120, alignment: .leading).foregroundStyle(V.iconOff) }
         }
         .font(V.font(12))
     }
@@ -396,6 +551,10 @@ struct DeckMixApp: App {
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                 Button("Find rekordbox XML") { app.library.discoverRekordboxXML() }
                 Divider()
+                Button(app.recordingTime == nil ? "Record Set" : "Stop Recording") { app.toggleRecording() }
+                    .keyboardShortcut("r", modifiers: [.command])
+                Button("Show Recordings") { app.showRecordings() }
+                Divider()
                 Button("Load Selected to Deck 1") { app.loadSelected(to: 0) }.keyboardShortcut(.leftArrow, modifiers: [.command])
                 Button("Load Selected to Deck 2") { app.loadSelected(to: 1) }.keyboardShortcut(.rightArrow, modifiers: [.command])
             }
@@ -407,14 +566,15 @@ struct DeckMixApp: App {
 /// "IN PLAYLISTS" menu above the track list: every playlist holding the selected track; picking one
 /// opens it with the track selected.
 struct InPlaylistsMenu: View {
-    let lib: Library
+    let browser: Browser
     let track: Track?
+    var width: CGFloat = 150
     var body: some View {
-        let found = track.map { lib.playlists(containing: $0) } ?? []
+        let found = track.map { browser.lib.playlists(containing: $0) } ?? []
         Menu {
             if let track, !found.isEmpty {
                 ForEach(found, id: \.node.id) { f in
-                    Button(f.path) { lib.reveal(track, in: f.node) }
+                    Button(f.path) { browser.reveal(track, in: f.node) }
                 }
             } else {
                 Text(track == nil ? "Select a track first" : "Not in any playlist")
@@ -424,7 +584,7 @@ struct InPlaylistsMenu: View {
                 .font(V.font(11)).foregroundStyle(V.primary)
         }
         .menuStyle(.borderlessButton).menuIndicator(.visible)
-        .frame(width: 150, height: 22)
+        .frame(width: width, height: 22)
         .background(RoundedRectangle(cornerRadius: V.rounding).fill(V.textComponentBg))
         .help("Playlists that hold the selected track. Pick one to open it with the track selected.")
     }
@@ -432,15 +592,16 @@ struct InPlaylistsMenu: View {
 
 struct NodeRow: View {
     let node: PlaylistNode
-    @Bindable var lib: Library
+    let lib: Library
+    let browser: Browser
 
     var body: some View {
         if let kids = node.children {
             DisclosureGroup(isExpanded: Binding(
-                get: { lib.expanded.contains(node.id) },
-                set: { open in if open { lib.expanded.insert(node.id) } else { lib.expanded.remove(node.id) } })
+                get: { browser.expanded.contains(node.id) },
+                set: { open in if open { browser.expanded.insert(node.id) } else { browser.expanded.remove(node.id) } })
             ) {
-                ForEach(kids) { NodeRow(node: $0, lib: lib) }
+                ForEach(kids) { NodeRow(node: $0, lib: lib, browser: browser) }
             } label: { label }
         } else {
             label
@@ -452,6 +613,7 @@ struct NodeRow: View {
             .font(V.font(12))
             .tag(node.id)
             .id(node.id)
+            .listRowBackground(RowSelection(on: browser.selectedNodeID == node.id, active: browser.browseOnPlaylists, inset: 10))
             .contextMenu {
                 if node.sourcePath != nil {
                     Button("Remove from library") { lib.removeSource(node) }
@@ -524,32 +686,35 @@ struct WaveColorPicker: View {
 /// = where it goes, BEAT FX ON/OFF = on, BEAT ◀ ▶ = LPF / BPF / HPF. RESO is set here.
 struct FilterControls: View {
     @Environment(AppModel.self) private var app
+    /// Controller whose filter this is (0 when they share one).
+    var unit = 0
+    var compact = false
 
     var body: some View {
-        let m = app.mixer
+        let m = app.fx[unit]
         HStack(spacing: 8) {
-            Text("FILTER").font(V.font(10)).foregroundStyle(V.iconOff)
-            VButton(title: "ON", on: m.filterOn, color: V.primary, filled: true, width: 28, height: 18, fontSize: 9, hPad: 0) {
-                m.filterOn.toggle()
+            if !compact { Text("FILTER").font(V.font(10)).foregroundStyle(V.iconOff) }
+            VButton(title: "ON", on: m.on, color: V.primary, filled: true, width: 28, height: 18, fontSize: 9, hPad: 0) {
+                m.on.toggle()
             }
             .help("Filter on / off (BEAT FX ON/OFF)")
             HStack(spacing: 2) {
                 ForEach(MixerModel.FilterMode.allCases, id: \.self) { md in
-                    VButton(title: md.name, on: m.filterMode == md, color: V.primary, width: 30, height: 18, fontSize: 9, hPad: 0) {
-                        m.filterMode = md
+                    VButton(title: md.name, on: m.mode == md, color: V.primary, width: 30, height: 18, fontSize: 9, hPad: 0) {
+                        m.mode = md
                     }
                 }
             }
             .help("Low-pass, band-pass or high-pass (BEAT ◀ ▶)")
-            VKnob(value: Bindable(m).filterFreq, label: "FREQ", size: 22, defaultValue: 1, readout: hz(m.filterHz), pill: false, sideLabel: 26)
-                .help("Cutoff: \(hz(m.filterHz)) (BEAT FX LEVEL/DEPTH)")
-            VKnob(value: Bindable(m).filterReso, label: "RESO", size: 22, defaultValue: 0.3,
-                  readout: "\(Int(m.filterReso * 100))%", pill: false, sideLabel: 26)
-                .help("Resonance: \(Int(m.filterReso * 100))%")
+            VKnob(value: Bindable(m).freq, label: "FREQ", size: 22, defaultValue: 1, readout: hz(m.hz), pill: false, sideLabel: 26)
+                .help("Cutoff: \(hz(m.hz)) (BEAT FX LEVEL/DEPTH)")
+            VKnob(value: Bindable(m).reso, label: "RESO", size: 22, defaultValue: 0.3,
+                  readout: "\(Int(m.reso * 100))%", pill: false, sideLabel: 26)
+                .help("Resonance: \(Int(m.reso * 100))%")
             HStack(spacing: 2) {
                 ForEach(MixerModel.FilterTarget.allCases, id: \.self) { t in
-                    VButton(title: t.name, on: m.filterTarget == t, color: V.primary, width: t == .master ? 46 : 20, height: 18, fontSize: 9, hPad: 0) {
-                        m.filterTarget = t
+                    VButton(title: app.targetName(t, unit), on: m.target == t, color: V.primary, width: t == .master ? 46 : 20, height: 18, fontSize: 9, hPad: 0) {
+                        m.target = t
                     }
                 }
             }
@@ -563,60 +728,83 @@ struct FilterControls: View {
 /// REVERB in the top bar: shows the send level and opens the reverb's controls.
 struct ReverbButton: View {
     @Environment(AppModel.self) private var app
+    var unit = 0
     @State private var open = false
 
     var body: some View {
-        let m = app.mixer
+        let m = app.fx[unit]
         Button { open.toggle() } label: {
             HStack(spacing: 6) {
-                Text("REVERB").font(V.font(10)).foregroundStyle(m.reverbSend > 0.01 ? V.primary : V.iconOff)
+                Text(m.type.isReverb ? "REVERB" : m.type.name).font(V.font(10)).foregroundStyle(m.send > 0.01 ? V.primary : V.iconOff)
                 // send level as a short bar
                 ZStack(alignment: .leading) {
                     Capsule().fill(V.labelBg)
-                    Capsule().fill(V.primary).frame(width: 30 * m.reverbSend)
+                    Capsule().fill(V.primary).frame(width: 30 * m.send)
                 }
                 .frame(width: 30, height: 2)
             }
             .contentShape(Rectangle())
         }
-        .help("Reverb: send \(Int(m.reverbSend * 100))% from \(m.filterTarget == .master ? "the master" : "channel " + m.filterTarget.name) (CUE/MASTER knob, 1 / 2 / MASTER switch) — click for its controls")
-        .popover(isPresented: $open, arrowEdge: .bottom) { ReverbPanel().environment(app) }
+        .help("\(m.type.isReverb ? "Reverb" : m.type.name.capitalized): send \(Int(m.send * 100))% from \(m.target == .master && !app.splitLayout ? "the master" : "channel " + app.targetName(m.target, unit)) (\(app.sendKnobName(unit)) knob, 1 / 2 / MASTER switch) — click for its controls")
+        .popover(isPresented: $open, arrowEdge: .bottom) { ReverbPanel(unit: unit).environment(app) }
     }
 }
 
-/// The reverb's controls, laid out like a two-row pedal: DECAY · type · modulation · MIX on top,
-/// PRE-DELAY · LOW · HIGH · SHIMMER below, and the SEND the DDJ's HEADPHONES MIX (CUE/MASTER) knob sets.
+/// The send effect's controls: which effect, then DECAY / FEEDBACK · PRE-DELAY / TIME · modulation · MIX,
+/// LOW · HIGH · SHIMMER (reverbs), and the SEND that the controller's knob sets.
 struct ReverbPanel: View {
     @Environment(AppModel.self) private var app
+    var unit = 0
 
     var body: some View {
-        let m = app.mixer
+        let f = app.fx[unit]
+        let sweep = !f.type.isReverb && !f.type.isEcho
         VStack(spacing: 14) {
-            HStack(alignment: .top, spacing: 18) {
-                VKnob(value: Bindable(m).reverbDecay, label: "DECAY", size: 36, defaultValue: 0.5,
-                      readout: "\(Int(m.reverbDecay * 100))%", pill: false)
-                selector("VERB", MixerModel.VerbType.allCases.map { t in (t.name, m.reverbType == t, { m.reverbType = t }) })
-                selector("MOD", MixerModel.VerbMod.allCases.map { md in (md.name, m.reverbMod == md, { m.reverbMod = md }) })
-                VKnob(value: Bindable(m).reverbMix, label: "MIX", size: 36, defaultValue: 0.5,
-                      readout: "\(Int(m.reverbMix * 100))%", pill: false)
+            // which effect: reverbs, echoes in time with the track, sweeps
+            VStack(spacing: 4) {
+                ForEach([[MixerModel.VerbType.plate, .room, .spring, .hall], [.echo, .pingPong, .dub], [.flanger, .phaser]], id: \.self) { row in
+                    HStack(spacing: 4) {
+                        ForEach(row, id: \.self) { t in
+                            VButton(title: t.name, on: f.type == t, color: V.primary, width: 68, height: 20, fontSize: 9, hPad: 0) { f.type = t }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
             }
             HStack(alignment: .top, spacing: 18) {
-                VKnob(value: Bindable(m).reverbPredelay, label: "PRE-DELAY", size: 36, defaultValue: 0.15,
-                      readout: "\(Int(m.reverbPredelay * 500)) ms", pill: false)
-                VKnob(value: Bindable(m).reverbLow, label: "LOW", size: 36, bipolar: true, defaultValue: 0.5,
-                      readout: String(format: "%+.0f dB", (m.reverbLow - 0.5) * 18), pill: false)
-                VKnob(value: Bindable(m).reverbHigh, label: "HIGH", size: 36, bipolar: true, defaultValue: 0.5,
-                      readout: String(format: "%+.0f dB", (m.reverbHigh - 0.5) * 18), pill: false)
-                VKnob(value: Bindable(m).reverbShimmer, label: "SHIMMER", size: 36, defaultValue: 0,
-                      readout: "\(Int(m.reverbShimmer * 100))%", pill: false)
+                VKnob(value: Bindable(f).decay, label: f.type.isReverb ? "DECAY" : "FEEDBACK", size: 36, defaultValue: 0.5,
+                      readout: "\(Int(f.decay * 100))%", pill: false).frame(width: 60)
+                if f.type.isReverb {
+                    VKnob(value: Bindable(f).predelay, label: "PRE-DELAY", size: 36, defaultValue: 0.15,
+                          readout: "\(Int(f.predelay * 500)) ms", pill: false).frame(width: 60)
+                } else {
+                    // in beats; the label always shows the time
+                    VKnob(value: Bindable(f).time, label: BeatTimes.text(BeatTimes.pick(f.time, sweep ? BeatTimes.sweep : BeatTimes.echo)),
+                          size: 36, defaultValue: 0.65, pill: false).frame(width: 60)
+                        .help(sweep ? "How long one sweep takes" : "Time between the echoes")
+                }
+                selector("MOD", MixerModel.VerbMod.allCases.map { md in (md.name, f.mod == md, { f.mod = md }) })
+                VKnob(value: Bindable(f).mix, label: "MIX", size: 36, defaultValue: 0.5,
+                      readout: "\(Int(f.mix * 100))%", pill: false).frame(width: 60)
+            }
+            HStack(alignment: .top, spacing: 18) {
+                VKnob(value: Bindable(f).low, label: "LOW", size: 36, bipolar: true, defaultValue: 0.5,
+                      readout: String(format: "%+.0f", (f.low - 0.5) * 18), pill: false).frame(width: 60)
+                VKnob(value: Bindable(f).high, label: "HIGH", size: 36, bipolar: true, defaultValue: 0.5,
+                      readout: String(format: "%+.0f", (f.high - 0.5) * 18), pill: false).frame(width: 60)
+                if f.type.isReverb {
+                    VKnob(value: Bindable(f).shimmer, label: "SHIMMER", size: 36, defaultValue: 0,
+                          readout: "\(Int(f.shimmer * 100))%", pill: false).frame(width: 60)
+                }
+                Spacer(minLength: 0)
             }
             Rectangle().fill(V.labelBg).frame(height: 1)
             HStack(spacing: 10) {
-                VKnob(value: Bindable(m).reverbSend, label: "SEND", size: 26, defaultValue: 0,
-                      readout: "\(Int(m.reverbSend * 100))%", pill: false, sideLabel: 34)
+                VKnob(value: Bindable(f).send, label: "SEND", size: 26, defaultValue: 0,
+                      readout: "\(Int(f.send * 100))%", pill: false, sideLabel: 34)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Send: CUE/MASTER knob")
-                    Text("From: \(m.filterTarget == .master ? "MASTER" : "CH " + m.filterTarget.name) (1 / 2 / MASTER switch)")
+                    Text("Send: \(app.sendKnobName(unit)) knob")
+                    Text("From: \(f.target == .master && !app.splitLayout ? "MASTER" : "CH " + app.targetName(f.target, unit)) (1 / 2 / MASTER switch)")
                 }
                 .font(V.font(10)).foregroundStyle(V.iconOff)
                 .fixedSize()

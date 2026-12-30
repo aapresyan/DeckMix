@@ -10,6 +10,17 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
         let env = ProcessInfo.processInfo.environment
         layerIsolation = env["SNAP_LIVE"] != nil     // SNAP_LIVE: draw through the real window views
         let app = AppModel()
+        if env["SNAP_SPLIT"] != nil {               // as with two controllers plugged in
+            app.controllerNames = ["DDJ-400", "DDJ-FLX4"]
+            app.deckCount = 4
+            app.fx[1].target = .ch2; app.fx[1].mode = .hpf; app.fx[1].freq = 0.4; app.fx[1].send = 0.5
+            app.mixer.cueMix2 = 0.6
+            app.fx[1].type = .pingPong
+        }
+        if env["SNAP_SELECT"] != nil {
+            for (i, b) in app.library.browsers.enumerated() { b.selectedTrackID = b.visibleTracks.dropFirst(2 + i).first?.id }
+            app.library.browsers[1].browseOnPlaylists = env["SNAP_SELECT"] == "2"
+        }
         if env["SNAP_JUMP"] != nil { app.decks[0].padMode = .beatJump }
         if let style = env["SNAP_STYLE"], let s = WaveStyle(rawValue: style) { app.waveStyle = s }
         if let c = env["SNAP_COLOR"], let wc = WaveColor(rawValue: c) { app.waveColor = wc }
@@ -23,34 +34,24 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
             app.decks[0].seek(60)
             app.decks[0].p.pointee.position = 60 * app.decks[0].srcRate
         }
+        let snapH = CGFloat(Double(env["SNAP_H"] ?? "600") ?? 600)
         let view = VStack(spacing: V.padding) {
             TopBar()
-            VSection(title: "DECKS", power: nil) {
-                VStack(spacing: app.deckCount == 4 ? 3 : V.padding) {
-                    ForEach(app.decks, id: \.index) { d in VWell { ZoomWaveform(deck: d) } }
-                }
-            }
-            .frame(height: 176)
-            HStack(spacing: 6) {
-                DeckPanel(deck: app.allDecks[app.side[0]])
-                MixerPanel(app: app)
-                DeckPanel(deck: app.allDecks[app.side[1]])
-            }
-            .frame(height: DeckPanel.height)
-            Spacer(minLength: 0)
+            DeckArea(windowHeight: snapH)
+            if env["SNAP_BROWSER"] != nil { BrowserArea() } else { Spacer(minLength: 0) }
         }
         .padding(V.padding)
         .background(V.background)
         .foregroundStyle(V.bodyText)
         .font(V.font(12))
-        .frame(width: CGFloat(Double(ProcessInfo.processInfo.environment["SNAP_W"] ?? "1500") ?? 1500), height: 600)
+        .frame(width: CGFloat(Double(ProcessInfo.processInfo.environment["SNAP_W"] ?? "1500") ?? 1500), height: snapH)
         .environment(app)
         .preferredColorScheme(.dark)
         if env["SNAP_LIVE"] != nil {
             _ = NSApplication.shared
             let w = CGFloat(Double(env["SNAP_W"] ?? "1500") ?? 1500)
             let host = NSHostingView(rootView: view)
-            host.frame = CGRect(x: 0, y: 0, width: w, height: 600)
+            host.frame = CGRect(x: 0, y: 0, width: w, height: snapH)
             let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             win.contentView = host
             win.setFrameOrigin(NSPoint(x: -20000, y: -20000))
@@ -63,7 +64,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
             exit(0)
         }
         if env["SNAP_VERB"] != nil {      // the reverb panel on its own
-            let r = ImageRenderer(content: ReverbPanel().environment(app).background(V.body).preferredColorScheme(.dark))
+            let r = ImageRenderer(content: HStack(alignment: .top) { ReverbPanel(unit: 0); ReverbPanel(unit: 1) }.environment(app).background(V.body).preferredColorScheme(.dark))
             r.scale = 2
             if let img = r.nsImage, let t = img.tiffRepresentation, let rep = NSBitmapImageRep(data: t) {
                 try? rep.representation(using: .png, properties: [:])?.write(to: out)

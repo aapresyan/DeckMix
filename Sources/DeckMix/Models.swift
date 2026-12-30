@@ -418,62 +418,77 @@ import IOKit.pwr_mgt
     var master = 0.8 { didSet { m.pointee.master = master } }
     var cueMix = 0.0 { didSet { m.pointee.cueMix = cueMix } }
     var headphones = 0.7 { didSet { m.pointee.headphones = headphones } }
+    /// The second controller's headphones.
+    var cueMix2 = 0.0 { didSet { m.pointee.cueMix2 = cueMix2 } }
+    var headphones2 = 0.7 { didSet { m.pointee.headphones2 = headphones2 } }
 
-    /// Xone-style filter on the DDJ's BEAT FX section: LEVEL/DEPTH is FREQ, the 1 / 2 / MASTER switch
-    /// picks where it goes, BEAT FX ON/OFF turns it on. RESO and the mode are set in the app.
     enum FilterMode: Int, CaseIterable { case lpf, bpf, hpf
         var name: String { ["LPF", "BPF", "HPF"][rawValue] }
     }
     enum FilterTarget: Int, CaseIterable { case ch1, ch2, master
         var name: String { ["1", "2", "MASTER"][rawValue] }
     }
-    /// On from the start (the knob works straight away; fully open it changes nothing); remembered.
-    var filterOn = UserDefaults.standard.object(forKey: "filterOn") as? Bool ?? true {
-        didSet { m.pointee.fxOn = filterOn; UserDefaults.standard.set(filterOn, forKey: "filterOn") }
-    }
-    var filterFreq = 1.0 { didSet { m.pointee.fxFreq = filterFreq } }
-    var filterReso = UserDefaults.standard.object(forKey: "filterReso") as? Double ?? 0.3 {
-        didSet { m.pointee.fxReso = filterReso; UserDefaults.standard.set(filterReso, forKey: "filterReso") }
-    }
-    var filterMode = FilterMode(rawValue: UserDefaults.standard.integer(forKey: "filterMode")) ?? .lpf {
-        didSet { m.pointee.fxMode = filterMode.rawValue; UserDefaults.standard.set(filterMode.rawValue, forKey: "filterMode") }
-    }
-    var filterTarget = FilterTarget(rawValue: UserDefaults.standard.object(forKey: "filterTarget") as? Int ?? 2) ?? .master {
-        didSet { m.pointee.fxTarget = filterTarget.rawValue; UserDefaults.standard.set(filterTarget.rawValue, forKey: "filterTarget") }
-    }
-    /// Send reverb (REVERB panel): SEND is the DDJ's HEADPHONES MIX (CUE/MASTER) knob; the rest is set in the app and remembered.
-    enum VerbType: Int, CaseIterable { case plate, room, spring
-        var name: String { ["PLATE", "ROOM", "SPRING"][rawValue] }
+    /// The send effect (REVERB panel); its settings are in FxModel, one set per controller.
+    enum VerbType: Int, CaseIterable { case plate, room, spring, hall, echo, pingPong, dub, flanger, phaser
+        var name: String { ["PLATE", "ROOM", "SPRING", "HALL", "ECHO", "PING PONG", "DUB", "FLANGER", "PHASER"][rawValue] }
+        var isReverb: Bool { rawValue <= 3 }
+        var isEcho: Bool { (4...6).contains(rawValue) }
     }
     enum VerbMod: Int, CaseIterable { case off, light, deep
         var name: String { ["OFF", "LIGHT", "DEEP"][rawValue] }
     }
-    private static func saved(_ k: String, _ d: Double) -> Double { UserDefaults.standard.object(forKey: k) as? Double ?? d }
-    var reverbSend = 0.0 { didSet { m.pointee.reverb.send = reverbSend } }
-    var reverbMix = saved("verbMix", 0.5) { didSet { m.pointee.reverb.mix = reverbMix; UserDefaults.standard.set(reverbMix, forKey: "verbMix") } }
-    var reverbDecay = saved("verbDecay", 0.5) { didSet { m.pointee.reverb.decay = reverbDecay; UserDefaults.standard.set(reverbDecay, forKey: "verbDecay") } }
-    var reverbPredelay = saved("verbPredelay", 0.15) { didSet { m.pointee.reverb.predelay = reverbPredelay; UserDefaults.standard.set(reverbPredelay, forKey: "verbPredelay") } }
-    var reverbLow = saved("verbLow", 0.5) { didSet { m.pointee.reverb.low = reverbLow; UserDefaults.standard.set(reverbLow, forKey: "verbLow") } }
-    var reverbHigh = saved("verbHigh", 0.5) { didSet { m.pointee.reverb.high = reverbHigh; UserDefaults.standard.set(reverbHigh, forKey: "verbHigh") } }
-    var reverbShimmer = saved("verbShimmer", 0) { didSet { m.pointee.reverb.shimmer = reverbShimmer; UserDefaults.standard.set(reverbShimmer, forKey: "verbShimmer") } }
-    var reverbType = VerbType(rawValue: UserDefaults.standard.integer(forKey: "verbType")) ?? .plate {
-        didSet { m.pointee.reverb.type = reverbType.rawValue; UserDefaults.standard.set(reverbType.rawValue, forKey: "verbType") }
-    }
-    var reverbMod = VerbMod(rawValue: UserDefaults.standard.object(forKey: "verbMod") as? Int ?? 1) ?? .light {
-        didSet { m.pointee.reverb.mod = reverbMod.rawValue; UserDefaults.standard.set(reverbMod.rawValue, forKey: "verbMod") }
-    }
-
-    /// Cutoff in Hz for the FREQ readout (same curve as the audio side).
-    var filterHz: Double { 20 * pow(1000, filterFreq) }
-
     init(_ m: UnsafeMutablePointer<MasterParams>) {
         self.m = m
         m.pointee.cueMix = cueMix
-        m.pointee.fxOn = filterOn; m.pointee.fxFreq = filterFreq; m.pointee.fxReso = filterReso
-        m.pointee.fxMode = filterMode.rawValue; m.pointee.fxTarget = filterTarget.rawValue
-        m.pointee.reverb = ReverbParams(send: reverbSend, mix: reverbMix, decay: reverbDecay, predelay: reverbPredelay,
-                                        low: reverbLow, high: reverbHigh, shimmer: reverbShimmer,
-                                        type: reverbType.rawValue, mod: reverbMod.rawValue)
+    }
+}
+
+/// One controller's effects. Xone-style filter on the DDJ's BEAT FX section: LEVEL/DEPTH is FREQ, the
+/// 1 / 2 / MASTER switch picks where it goes, BEAT FX ON/OFF turns it on; RESO is set in the app.
+/// The reverb send is the HEADPHONES MIX (CUE/MASTER) knob and follows the same switch.
+@Observable final class FxModel {
+    @ObservationIgnored private let p: UnsafeMutablePointer<FxParams>
+    @ObservationIgnored private let suffix: String        // of the saved settings ("" = first controller)
+    private func save(_ v: Any, _ k: String) { UserDefaults.standard.set(v, forKey: k + suffix) }
+
+    /// On from the start (the knob works straight away; fully open it changes nothing); remembered.
+    var on: Bool { didSet { p.pointee.on = on; save(on, "filterOn") } }
+    var freq = 1.0 { didSet { p.pointee.freq = freq } }
+    var reso: Double { didSet { p.pointee.reso = reso; save(reso, "filterReso") } }
+    var mode: MixerModel.FilterMode { didSet { p.pointee.mode = mode.rawValue; save(mode.rawValue, "filterMode") } }
+    var target: MixerModel.FilterTarget { didSet { p.pointee.target = target.rawValue; save(target.rawValue, "filterTarget") } }
+    var send = 0.0 { didSet { p.pointee.send = send } }
+    // the send effect: which one, and its knobs (all remembered)
+    var type: MixerModel.VerbType { didSet { p.pointee.verb.type = type.rawValue; save(type.rawValue, "verbType") } }
+    var mod: MixerModel.VerbMod { didSet { p.pointee.verb.mod = mod.rawValue; save(mod.rawValue, "verbMod") } }
+    var mix: Double { didSet { p.pointee.verb.mix = mix; save(mix, "verbMix") } }
+    var decay: Double { didSet { p.pointee.verb.decay = decay; save(decay, "verbDecay") } }
+    var predelay: Double { didSet { p.pointee.verb.predelay = predelay; save(predelay, "verbPredelay") } }
+    var low: Double { didSet { p.pointee.verb.low = low; save(low, "verbLow") } }
+    var high: Double { didSet { p.pointee.verb.high = high; save(high, "verbHigh") } }
+    var shimmer: Double { didSet { p.pointee.verb.shimmer = shimmer; save(shimmer, "verbShimmer") } }
+    var time: Double { didSet { p.pointee.verb.time = time; save(time, "verbTime") } }
+    /// Seconds per beat of the track the effect is on, for the echo and sweep times.
+    func follow(beat: Double) { p.pointee.verb.beat = min(2, max(0.2, beat)) }
+    /// Cutoff in Hz for the FREQ readout (same curve as the audio side).
+    var hz: Double { 20 * pow(1000, freq) }
+
+    init(_ p: UnsafeMutablePointer<FxParams>, suffix: String) {
+        self.p = p; self.suffix = suffix
+        let d = UserDefaults.standard
+        on = d.object(forKey: "filterOn" + suffix) as? Bool ?? true
+        reso = d.object(forKey: "filterReso" + suffix) as? Double ?? 0.3
+        mode = MixerModel.FilterMode(rawValue: d.integer(forKey: "filterMode" + suffix)) ?? .lpf
+        target = MixerModel.FilterTarget(rawValue: d.object(forKey: "filterTarget" + suffix) as? Int ?? 2) ?? .master
+        // the second controller starts from the first one's effect settings
+        func v(_ k: String, _ normal: Double) -> Double { d.object(forKey: k + suffix) as? Double ?? d.object(forKey: k) as? Double ?? normal }
+        type = MixerModel.VerbType(rawValue: Int(v("verbType", 0))) ?? .plate
+        mod = MixerModel.VerbMod(rawValue: Int(v("verbMod", 1))) ?? .light
+        mix = v("verbMix", 0.5); decay = v("verbDecay", 0.5); predelay = v("verbPredelay", 0.15)
+        low = v("verbLow", 0.5); high = v("verbHigh", 0.5); shimmer = v("verbShimmer", 0); time = v("verbTime", 0.65)
+        p.pointee = FxParams(on: on, target: target.rawValue, freq: freq, reso: reso, mode: mode.rawValue, send: send,
+                             verb: ReverbParams(mix: mix, decay: decay, predelay: predelay, low: low, high: high, shimmer: shimmer,
+                                                type: type.rawValue, mod: mod.rawValue, time: time))
     }
 }
 
@@ -491,19 +506,123 @@ import IOKit.pwr_mgt
                 for d in allDecks.dropFirst(2) { d.playing = false; d.pfl = false }
                 side = [0, 1]
             }
+            updateRouting()
+            if oldValue != deckCount, controllerNames[1] != nil { midi.requestControlPositions(1) }   // its faders move other decks now
         }
     }
     /// Which deck each side of the controller plays: left 0 or 2 (deck 1 / 3), right 1 or 3 (deck 2 / 4).
     var side: [Int] = [0, 1] { didSet { sidesChanged() } }
     func switchSide(_ s: Int) { if deckCount == 4 { side[s] = side[s] == s ? s + 2 : s } }
-    private func sideDeck(_ ch: UInt8) -> DeckModel { allDecks[side[Int(ch)]] }
     private func sidesChanged() {
-        engine.master.pointee.sideL = side[0]
-        engine.master.pointee.sideR = side[1]
         for d in allDecks { d.other = allDecks[side[d.index % 2 == 0 ? 1 : 0]] }
-        ledCache.removeAll()
-        if controllerName != nil { side.forEach { sendPadMode(allDecks[$0]) } }
+        updateRouting()
     }
+
+    /// Two controllers: the first plays decks 1 / 2, the second 3 / 4, and `side` only picks the panels on screen.
+    /// In 2-deck mode both play decks 1 / 2.
+    var controllerNames: [String?] = [nil, nil]
+    var twoControllers: Bool { controllerNames[0] != nil && controllerNames[1] != nil }
+    /// Each controller has its own half of the screen: decks, mixer channels and browser.
+    var splitLayout: Bool { twoControllers && deckCount == 4 }
+    /// The browser panel that loads this deck.
+    private func browser(forDeck i: Int) -> Browser { library.browsers[splitLayout ? i / 2 : 0] }
+    private func browser(forUnit u: Int) -> Browser { library.browsers[splitLayout ? u : 0] }
+    private func deckIndex(_ unit: Int, _ ch: Int) -> Int {
+        if deckCount == 2 { return ch }
+        return unit == 1 ? ch + 2 : (controllerNames[1] != nil ? ch : side[ch])
+    }
+    /// Each controller's filter and reverb send. Without the split only the first is used, by any controller.
+    let fx: [FxModel]
+    private func fxModel(_ unit: Int) -> FxModel { fx[splitLayout ? unit : 0] }
+    /// The FLX4 reports its 1 / 2 / 1&2 switch as channel 1 on/off and channel 2 on/off (nil: not heard yet).
+    @ObservationIgnored private var flxSwitch: [[Bool?]] = [[nil, nil], [nil, nil]]
+    @ObservationIgnored private var lastFxPress: (unit: Int, ch: UInt8, note: UInt8, at: Date) = (0, 0, 0, .distantPast)
+    /// Without the split the second controller shares these controls: they must not jump when it is plugged in.
+    @ObservationIgnored private var sharedMutedUntil = Date.distantPast
+    func targetName(_ t: MixerModel.FilterTarget, _ unit: Int) -> String {
+        guard splitLayout else { return t.name }
+        let d = unit * 2 + 1
+        return t == .master ? "\(d) + \(d + 1)" : "\(d + t.rawValue)"
+    }
+
+    // MARK: recording
+    /// Seconds recorded so far, nil when not recording.
+    private(set) var recordingTime: Int?
+    var recordingError: String?
+    func toggleRecording() {
+        if recordingTime != nil { stopRecording(); return }
+        recordingError = nil
+        do {
+            try engine.recorder.start(sampleRate: engine.outRate)
+            recordingTime = 0
+        } catch { recordingError = error.localizedDescription }
+    }
+    func stopRecording() {
+        guard recordingTime != nil else { return }
+        recordingTime = nil
+        if let u = engine.recorder.stop() { library.status = "Saved \(u.lastPathComponent) in Music › DeckMix Recordings" }
+    }
+    func showRecordings() {
+        try? FileManager.default.createDirectory(at: Recorder.folder, withIntermediateDirectories: true)
+        if let u = engine.recorder.url, FileManager.default.fileExists(atPath: u.path) { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+        else { NSWorkspace.shared.open(Recorder.folder) }
+    }
+
+    // MARK: SAMPLER levels (on screen only): 0 silent, 0.5 as made, 1 = +6 dB; remembered
+    var drumLevel = UserDefaults.standard.object(forKey: "drumLevel") as? Double ?? 0.5 { didSet { samplerLevelsChanged() } }
+    var noteLevel = UserDefaults.standard.object(forKey: "noteLevel") as? Double ?? 0.5 { didSet { samplerLevelsChanged() } }
+    private func samplerLevelsChanged() {
+        engine.sampler.gainTarget.pointee = Float(2 * drumLevel)
+        engine.notes.gainTarget.pointee = 2 * noteLevel
+        UserDefaults.standard.set(drumLevel, forKey: "drumLevel")
+        UserDefaults.standard.set(noteLevel, forKey: "noteLevel")
+    }
+
+    // MARK: MASTER LEVEL knob
+    /// The controller whose MASTER LEVEL sets the master volume: the one that is the main audio output.
+    /// (Sound going elsewhere, e.g. the Mac's speakers: the first controller.) The other one's does nothing here.
+    private(set) var masterUnit = 0
+    @ObservationIgnored private var masterLevels: [Double?] = [nil, nil]     // last position each controller reported
+    private func setMasterUnit(_ u: Int) {
+        guard u != masterUnit else { return }
+        masterUnit = u
+        if let v = masterLevels[u] { mixer.master = v }
+    }
+
+    private func updateRouting() {
+        let m = engine.master
+        let jog = (deckIndex(0, 0), deckIndex(0, 1), deckIndex(1, 0), deckIndex(1, 1))
+        if jog != m.pointee.jogDecks {
+            m.pointee.jogDecks = jog
+            for d in engine.decks { d.params.pointee.jogTouched = false }   // the release would reach another deck
+        }
+        let unit = controllerNames[0] == nil && controllerNames[1] != nil ? 1 : 0
+        m.pointee.split = splitLayout
+        m.pointee.sideL = deckIndex(unit, 0)
+        m.pointee.sideR = deckIndex(unit, 1)
+        ledCache = [[:], [:]]
+        if controllerName != nil { decks.forEach { sendPadMode($0) } }
+    }
+
+    private func controllersChanged() {
+        let hadSecond = controllerNames[1] != nil
+        controllerNames = midi.names
+        masterLevels = [nil, nil]                      // each reports its knobs again
+        flxSwitch = [[nil, nil], [nil, nil]]
+        let n = midi.names.compactMap { $0 }
+        controllerName = n.count == 2 ? (n[0] == n[1] ? "2 × \(n[0])" : "\(n[0]) + \(n[1])") : n.first
+        for d in engine.decks { d.params.pointee.jogTouched = false }
+        shiftHeld = []
+        if twoControllers && !hadSecond && deckCount == 2 { deckCount = 4 }
+        updateRouting()
+        guard controllerName != nil else { return }
+        pickAudioDevice()
+        // The DDJ can't report its pad mode, but it takes one: put it in the app's mode.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.decks.forEach { self.sendPadMode($0) } }
+    }
+
+    func swapControllers() { midi.swap() }
+
     let mixer: MixerModel
     let library = Library()
 
@@ -512,7 +631,7 @@ import IOKit.pwr_mgt
     var outputDevice: AudioDevice?
     var audioError: String?
     var lastMIDI = ""
-    var shift = false
+    @ObservationIgnored private var shiftHeld: Set<Int> = []      // SHIFT keys down (controller * 2 + side)
     /// Tempo master deck (rekordbox-style): the first deck to play, passed on when it stops,
     /// or set with a long press on BEAT SYNC / the MASTER tag.
     var masterIndex: Int? { didSet { for d in allDecks { d.isMaster = d.index == masterIndex } } }
@@ -548,9 +667,16 @@ import IOKit.pwr_mgt
     @ObservationIgnored private var keyMonitor: Any?
     /// Waveform zoom steps (seconds across), shared by the top bar menu and the − / + keys.
     static let zoomSteps: [Double] = [4, 6, 8, 12, 16, 24]
-    @ObservationIgnored private var msb: [UInt16: UInt8] = [:]   // 14-bit CC high bytes, MIDI thread only
-    @ObservationIgnored private var ledCache: [UInt16: UInt8] = [:]
-    @ObservationIgnored private var userPickedDevice = false
+    @ObservationIgnored private var msb: [[UInt16: UInt8]] = [[:], [:]]   // 14-bit CC high bytes, MIDI thread only
+    @ObservationIgnored private var ledCache: [[UInt16: UInt8]] = [[:], [:]]
+    /// The output picked in the speaker menu, remembered: used whenever it is plugged in.
+    private func pickedDevice() -> AudioDevice? {
+        let d = UserDefaults.standard
+        guard let name = d.string(forKey: "outputName") else { return nil }
+        let uid = d.string(forKey: "outputUID") ?? ""
+        // a USB device's identifier can change with the port, so then its name decides
+        return audioDevices.first { !uid.isEmpty && AudioDevices.uid($0.id) == uid } ?? audioDevices.first { $0.name == name }
+    }
     @ObservationIgnored private var blink = 0
 
     init() {
@@ -558,6 +684,8 @@ import IOKit.pwr_mgt
         let dsps = engine.decks
         allDecks = (0..<4).map { DeckModel(index: $0, dsp: dsps[$0]) }
         mixer = MixerModel(engine.master)
+        let mp = engine.master
+        fx = [FxModel(mp.pointer(to: \.fxA)!, suffix: ""), FxModel(mp.pointer(to: \.fxB)!, suffix: "2")]
         allDecks[0].other = allDecks[1]; allDecks[1].other = allDecks[0]
         allDecks[2].other = allDecks[1]; allDecks[3].other = allDecks[0]
         for d in engine.decks { d.params.pointee.jogScale = jogScale }
@@ -571,26 +699,27 @@ import IOKit.pwr_mgt
             d.notes = engine.notes
         }
 
-        midi.onMessage = { [weak self] s, d1, d2 in self?.midiIn(s, d1, d2) }
-        midi.onConnectionChange = { [weak self] name in
-            guard let self else { return }
-            self.controllerName = name
-            self.ledCache.removeAll()
-            if name != nil {
-                self.pickAudioDevice()
-                // The DDJ can't report its pad mode, but it takes one: put it in the app's mode.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.side.forEach { self.sendPadMode(self.allDecks[$0]) } }
-            }
+        samplerLevelsChanged()
+        engine.recorder.onError = { [weak self] m in
+            self?.stopRecording()
+            self?.recordingError = "Recording stopped: \(m)"
+        }
+        engine.onRateChange = { [weak self] in
+            guard let self, self.recordingTime != nil else { return }
+            self.stopRecording()                                  // go on in a new file at the new rate
+            DispatchQueue.main.async { self.toggleRecording() }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.stopRecording()
+        }
+        midi.onMessage = { [weak self] u, s, d1, d2 in self?.midiIn(u, s, d1, d2) }
+        midi.onConnectionChange = { [weak self] in self?.controllersChanged() }
+        midi.onPositionQuery = { [weak self] u in
+            self?.restoreUnreported(u)
+            if u == 1 { self?.sharedMutedUntil = Date().addingTimeInterval(1.5) }
         }
         // snapshots (--snapshot) never touch the DDJ or the audio device: the real app may be playing
         if !snapshotMode { midi.connect() }
-        controllerName = snapshotMode ? nil : midi.deviceName
-        if controllerName != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                guard let self else { return }
-                self.side.forEach { self.sendPadMode(self.allDecks[$0]) }
-            }
-        }
         if !snapshotMode {
             pickAudioDevice()
             watchAudioDevices()
@@ -611,11 +740,9 @@ import IOKit.pwr_mgt
             guard let self, e.modifierFlags.intersection([.command, .control, .option]).isEmpty,
                   !((e.window?.firstResponder as? NSTextView)?.isFieldEditor ?? false),
                   let ch = e.charactersIgnoringModifiers else { return e }
-            let steps = AppModel.zoomSteps
-            let i = steps.firstIndex { $0 >= self.zoomSeconds } ?? steps.count - 1
             switch ch {
-            case "+", "=": self.zoomSeconds = steps[max(0, i - 1)]; return nil
-            case "-", "_": self.zoomSeconds = steps[min(steps.count - 1, steps[i] > self.zoomSeconds ? i : i + 1)]; return nil
+            case "+", "=": self.zoomWaveforms(-1); return nil
+            case "-", "_": self.zoomWaveforms(1); return nil
             default: return e
             }
         }
@@ -628,24 +755,58 @@ import IOKit.pwr_mgt
         RunLoop.main.add(timer!, forMode: .common)
     }
 
+    /// One step in (-1: fewer seconds across) or out (1).
+    private func zoomWaveforms(_ step: Int) {
+        let steps = AppModel.zoomSteps
+        let i = steps.firstIndex { $0 >= zoomSeconds } ?? steps.count - 1
+        zoomSeconds = step < 0 ? steps[max(0, i - 1)] : steps[min(steps.count - 1, steps[i] > zoomSeconds ? i : i + 1)]
+    }
+
     // MARK: audio devices
 
     func pickAudioDevice() {
         audioDevices = AudioDevices.all()
-        if userPickedDevice, let cur = outputDevice, audioDevices.contains(where: { $0.id == cur.id }) { return }
-        let ddj = audioDevices.first { d in MIDIManager.match.contains { d.name.localizedCaseInsensitiveContains($0) } }
+        if let d = pickedDevice() {
+            useOutput(d)
+            return
+        }
+        let ddjs = audioDevices.filter { d in MIDIManager.match.contains { d.name.localizedCaseInsensitiveContains($0) } }
+        // stay on the DDJ in use when a second one is plugged in; otherwise the first controller's
+        let ddj = ddjs.first { $0.id == outputDevice?.id }
+            ?? ddjs.first { d in controllerNames[0].map { d.name.localizedCaseInsensitiveContains($0) } ?? false }
+            ?? ddjs.first
         let def = audioDevices.first { $0.id == AudioDevices.defaultOutput() } ?? audioDevices.first
-        if let d = ddj ?? def, d.id != outputDevice?.id { startAudio(d) }
+        if let d = ddj ?? def { useOutput(d) }
+    }
+
+    /// Audio device of the controller in each slot.
+    private func controllerDevices() -> [AudioDevice?] {
+        var left = audioDevices
+        return controllerNames.map { name in
+            guard let name, let i = left.firstIndex(where: { $0.name.localizedCaseInsensitiveContains(name) }) else { return nil }
+            return left.remove(at: i)                 // two of the same model: one each
+        }
+    }
+
+    /// Plays on this device, and when it is one of two controllers', also into the other one's headphones.
+    private func useOutput(_ d: AudioDevice) {
+        let devs = controllerDevices()
+        let unit = devs.firstIndex { $0?.id == d.id }
+        engine.master.pointee.mainUnit = unit ?? 0
+        setMasterUnit(unit ?? (controllerNames[0] == nil && controllerNames[1] != nil ? 1 : 0))
+        let second = unit.flatMap { devs[1 - $0] }
+        if d.id != outputDevice?.id || second?.id != output.second?.id { startAudio(d, second: second) }
     }
 
     func chooseOutput(_ d: AudioDevice) {
-        userPickedDevice = true
-        startAudio(d)
+        UserDefaults.standard.set(d.name, forKey: "outputName")
+        UserDefaults.standard.set(AudioDevices.uid(d.id), forKey: "outputUID")
+        useOutput(d)
     }
 
-    private func startAudio(_ d: AudioDevice) {
+    private func startAudio(_ d: AudioDevice, second: AudioDevice?) {
         do {
-            try output.start(d)
+            try output.start(d, second: second)
             outputDevice = d
             audioError = nil
         } catch {
@@ -664,7 +825,6 @@ import IOKit.pwr_mgt
             self.audioDevices = AudioDevices.all()
             if let b = before, !self.audioDevices.contains(where: { $0.id == b }) {
                 self.outputDevice = nil
-                self.userPickedDevice = false
             }
             self.pickAudioDevice()
         }
@@ -673,12 +833,12 @@ import IOKit.pwr_mgt
     // MARK: loading
 
     func loadSelected(to deck: Int) {
-        guard let t = library.selectedTrack else { return }
+        guard let t = browser(forDeck: deck).selectedTrack else { return }
         allDecks[deck].load(t)
     }
 
     /// Double-click: the first deck that is not playing.
-    func loadToFreeDeck(_ t: Track) {
+    func loadToFreeDeck(_ t: Track, among decks: [DeckModel]) {
         if let d = decks.first(where: { !$0.playing && $0.track == nil }) ?? decks.first(where: { !$0.playing }) {
             d.load(t)
         }
@@ -691,13 +851,14 @@ import IOKit.pwr_mgt
 
     // MARK: MIDI in (CoreMIDI thread)
 
-    private func midiIn(_ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
+    private func midiIn(_ unit: Int, _ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
         let type = status & 0xF0
         let ch = status & 0x0F
         let text = String(format: "%02X %02X %02X", status, d1, d2)
 
         // Time-critical: jog wheels go straight to the audio parameters.
-        let sideIndex = ch == 0 ? engine.master.pointee.sideL : engine.master.pointee.sideR
+        let jog = engine.master.pointee.jogDecks
+        let sideIndex = unit == 0 ? (ch == 0 ? jog.0 : jog.1) : (ch == 0 ? jog.2 : jog.3)
         if type == 0xB0 && ch <= 1 {
             let p = engine.decks[sideIndex].params
             let delta = Int(d2) - 64
@@ -717,39 +878,46 @@ import IOKit.pwr_mgt
         if type == 0xB0 {
             if ch == 6 && d1 == DDJ400.browse {
                 let delta = d2 < 64 ? Int(d2) : Int(d2) - 128
-                DispatchQueue.main.async { self.library.browse(delta); self.lastMIDI = text }
+                DispatchQueue.main.async { self.browser(forUnit: unit).browse(delta); self.lastMIDI = text }
                 return
             }
             var cc = d1
             var value: Int
             let key = UInt16(status) << 8
             if d1 < 0x20 {
-                msb[key | UInt16(d1)] = d2
+                msb[unit][key | UInt16(d1)] = d2
                 value = Int(d2) << 7
             } else if d1 < 0x40 {
                 cc = d1 - 0x20
-                value = Int(msb[key | UInt16(cc)] ?? 0) << 7 | Int(d2)
+                value = Int(msb[unit][key | UInt16(cc)] ?? 0) << 7 | Int(d2)
             } else {
                 value = Int(d2) << 7
             }
             let v = Double(value) / 16383
-            DispatchQueue.main.async { self.control(ch: ch, cc: cc, v: v, raw: value); self.lastMIDI = text }
+            DispatchQueue.main.async { self.control(unit, ch: ch, cc: cc, v: v, raw: value); self.lastMIDI = text }
         } else if type == 0x90 || type == 0x80 {
             let on = type == 0x90 && d2 > 0
-            DispatchQueue.main.async { self.button(ch: ch, note: d1, on: on); self.lastMIDI = text }
+            DispatchQueue.main.async { self.button(unit, ch: ch, note: d1, on: on); self.lastMIDI = text }
         }
     }
 
     /// Knob with a centre detent: snap near the middle to exactly flat.
     private func detent(_ v: Double) -> Double { abs(v - 0.5) < 0.012 ? 0.5 : v }
 
-    private func control(ch: UInt8, cc: UInt8, v: Double, raw: Int) {
+    private func control(_ unit: Int, ch: UInt8, cc: UInt8, v: Double, raw: Int) {
         let key = Int(0xB0 | ch) << 8 | Int(cc)
-        if key == masterCC { mixer.master = v; return }
+        let muted = unit == 1 && !splitLayout && Date() < sharedMutedUntil
+        if key == masterCC {
+            masterLevels[unit] = v
+            remember(v, "master", unit)
+            if unit == masterUnit { mixer.master = v }
+            return
+        }
         if ch <= 1 {
-            let d = sideDeck(ch)
+            let d = allDecks[deckIndex(unit, Int(ch))]
             switch cc {
             case DDJ400.tempo: d.setPitchFader((Double(raw) - 8192) / 8192)
+            case FLX4.shiftTempo where isFLX(unit): d.setPitchFader((Double(raw) - 8192) / 8192)   // moved with SHIFT held
             case DDJ400.trim: d.trim = detent(v)
             case DDJ400.knobHigh: d.eqHigh = detent(v)      // HIGH → HIGH
             case DDJ400.knobMid: d.eqHiMid = detent(v)      // MID  → HI MID
@@ -757,35 +925,108 @@ import IOKit.pwr_mgt
             case DDJ400.channelFader: d.fader = v
             default: break
             }
-        } else if ch == 4 {
-            if cc == DDJ400.beatFxLevel { mixer.filterFreq = v }
+        } else if ch == 4 || ch == 5 {   // 5: the DDJ-FLX4 with its switch on channel 2
+            if cc == DDJ400.beatFxLevel, !muted { fxModel(unit).freq = v }
         } else if ch == 6 {
             switch cc {
-            case DDJ400.filterCh1: sideDeck(0).eqLow = detent(v)   // FILTER → LOW
-            case DDJ400.filterCh2: sideDeck(1).eqLow = detent(v)
-            case DDJ400.headphoneMix: mixer.reverbSend = v        // HEADPHONES MIX (CUE/MASTER) → reverb send; cue mix is set in the app
+            case FLX4.shiftBrowse where isFLX(unit):       // SHIFT + browse: waveform zoom, as in rekordbox
+                let d = raw >> 7
+                zoomWaveforms(d < 64 ? -1 : 1)
+            case DDJ400.headphoneLevel:                    // HEADPHONES LEVEL: this controller's PHONES
+                remember(v, "phones", unit)
+                setPhones(unit, v)
+            case DDJ400.headphoneMix where isFLX(unit):    // FLX4: CUE/MASTER is its own headphones' CUE MIX
+                remember(v, "cuemix", unit)
+                setCueMix(unit, v)
+            case DDJ400.filterCh1: allDecks[deckIndex(unit, 0)].eqLow = detent(v)   // FILTER → LOW
+            case DDJ400.filterCh2: allDecks[deckIndex(unit, 1)].eqLow = detent(v)
+            // reverb send: CUE/MASTER, on the FLX4 MIC LEVEL; the DDJ-400's cue mix is set in the app
+            case DDJ400.headphoneMix where !isFLX(unit), FLX4.micLevel where isFLX(unit):
+                remember(v, "send", unit)
+                if !muted { fxModel(unit).send = v }
             default: break
             }
         }
     }
 
-    private func button(ch: UInt8, note: UInt8, on: Bool) {
+    /// DDJ-400: the switch position it moved to. FLX4: channel 1 or 2 went on or off, both on = 1&2.
+    private func fxSwitchMoved(_ unit: Int, _ note: UInt8, on: Bool) {
+        let t: MixerModel.FilterTarget
+        if isFLX(unit), note != DDJ400.beatFxMaster {
+            let c = note == DDJ400.beatFxCh1 ? 0 : 1
+            flxSwitch[unit][c] = on
+            // one of the two is always on, so what one says tells the other while that is still unheard
+            let other = flxSwitch[unit][1 - c] ?? true
+            if on { t = other ? .master : (c == 0 ? .ch1 : .ch2) }
+            else if other { t = c == 0 ? .ch2 : .ch1 }
+            else { return }                       // between two positions
+        } else {
+            guard on else { return }
+            t = note == DDJ400.beatFxCh1 ? .ch1 : note == DDJ400.beatFxCh2 ? .ch2 : .master
+        }
+        let muted = unit == 1 && !splitLayout && Date() < sharedMutedUntil
+        if !muted { fxModel(unit).target = t }
+    }
+
+    /// MIC LEVEL (reverb send), CUE/MASTER and MASTER LEVEL are missing from the FLX4's report: their last positions are
+    /// remembered for each controller and used until the knob moves.
+    private func remember(_ v: Double, _ knob: String, _ unit: Int) {
+        if let n = controllerNames[unit] { UserDefaults.standard.set(v, forKey: "knob.\(n).\(knob)") }
+    }
+    private func setCueMix(_ unit: Int, _ v: Double) {
+        if splitLayout && unit == 1 { mixer.cueMix2 = v } else { mixer.cueMix = v }
+    }
+    private func setPhones(_ unit: Int, _ v: Double) {
+        if splitLayout && unit == 1 { mixer.headphones2 = v } else { mixer.headphones = v }
+    }
+    private func restoreUnreported(_ unit: Int) {
+        guard let n = controllerNames[unit] else { return }
+        let d = UserDefaults.standard
+        if let v = d.object(forKey: "knob.\(n).phones") as? Double { setPhones(unit, v) }
+        if isFLX(unit), let v = d.object(forKey: "knob.\(n).cuemix") as? Double { setCueMix(unit, v) }
+        if splitLayout || unit == 0, let v = d.object(forKey: "knob.\(n).send") as? Double { fxModel(unit).send = v }
+        if masterLevels[unit] == nil, let v = d.object(forKey: "knob.\(n).master") as? Double {
+            masterLevels[unit] = v
+            if unit == masterUnit { mixer.master = v }
+        }
+    }
+
+    /// The knob that sets this side's reverb send, for the screen.
+    func sendKnobName(_ unit: Int) -> String { isFLX(unit) ? "MIC LEVEL" : "CUE/MASTER" }
+    private func isFLX(_ unit: Int) -> Bool { controllerNames[unit]?.localizedCaseInsensitiveContains("FLX") == true }
+    /// Every pad mode key of the FLX4, with the mode it means here.
+    private static let flxModeKeys: [(note: UInt8, mode: DeckModel.PadMode?)] = [
+        (DDJ400.modeHotCue, .hotCue), (DDJ400.modeBeatJump, .beatJump), (DDJ400.modeSampler, .sampler),
+        (DDJ400.modeBeatLoop, .beatLoop), (FLX4.padFX1, .beatLoop), (0x69, nil), (0x6B, nil), (0x6F, nil),
+    ]
+
+    private func button(_ unit: Int, ch: UInt8, note: UInt8, on: Bool) {
+        if ch <= 1, isFLX(unit), AppModel.flxModeKeys.contains(where: { $0.note == note }) {
+            // the FLX4 changes these lights by itself when pressed: set them all again
+            for k in AppModel.flxModeKeys { ledCache[unit][UInt16(0x90 | ch) << 8 | UInt16(k.note)] = nil }
+        }
         if ch <= 1 {
-            let d = sideDeck(ch)
+            let d = allDecks[deckIndex(unit, Int(ch))]
             switch note {
             case DDJ400.play: if on { d.playPause() }
             case DDJ400.cue: on ? d.cueDown() : d.cueUp()
             case DDJ400.shiftCue: if on { d.jumpToStart() }
             case DDJ400.loopIn: if on { d.setLoopIn() }
             case DDJ400.loopOut: if on { d.setLoopOut() }
-            case DDJ400.reloopExit: if on { d.reloopExit() }
-            case DDJ400.reloopStop: if on { d.reloopExit(); d.playing = false }
+            case DDJ400.reloopExit:
+                // FLX4: this key is 4 BEAT/EXIT (a 4-beat loop, or out of the loop); RELOOP is with SHIFT
+                if on { isFLX(unit) && !d.loopActive ? d.beatLoop(4) : d.reloopExit() }
+            case DDJ400.reloopStop: if on { d.reloopExit(); if !isFLX(unit) { d.playing = false } }
+            case FLX4.shiftPlay where isFLX(unit): if on { d.playPause() }
+            case FLX4.padFX1 where isFLX(unit): if on { d.setModeFromDevice(.beatLoop) }   // where the DDJ-400 has BEAT LOOP
             case DDJ400.callLeft: if on { d.loopActive ? d.resizeLoop(0.5) : d.beatJump(-4) }
             case DDJ400.callRight: if on { d.loopActive ? d.resizeLoop(2) : d.beatJump(4) }
             case DDJ400.quickJumpBack: if on { d.beatJump(-16) }
             case DDJ400.quickJumpFwd: if on { d.beatJump(16) }
             case DDJ400.headphoneCue: if on { d.pfl.toggle() }
-            case DDJ400.sync: if on { d.syncPressed() }
+            case DDJ400.sync:
+                // either SHIFT of this controller: tempo range (some send the plain note, not 0x60)
+                if on { shiftHeld.contains { $0 / 2 == unit } ? d.cycleRange() : d.syncPressed() }
             case DDJ400.syncLong: if on { setMaster(d.index) }
             case DDJ400.modeHotCue: if on { d.setModeFromDevice(.hotCue) }
             case DDJ400.modeBeatLoop: if on { d.setModeFromDevice(.beatLoop) }
@@ -793,33 +1034,44 @@ import IOKit.pwr_mgt
             case DDJ400.modeSampler: if on { d.setModeFromDevice(.sampler) }
             case DDJ400.shiftSync: if on { d.cycleRange() }
             case DDJ400.quantize: if on { d.quantize.toggle() }
-            case DDJ400.shift: shift = on
+            case DDJ400.shift:
+                if on { shiftHeld.insert(unit * 2 + Int(ch)) } else { shiftHeld.remove(unit * 2 + Int(ch)) }
             default: break
             }
-        } else if ch == 4 {
+        } else if ch == 4 || ch == 5 {
+            if [DDJ400.beatFxCh1, DDJ400.beatFxCh2, DDJ400.beatFxMaster].contains(note) {
+                // the FLX4 has two effect units: its switch at 1 / 1&2 is note 0x10 on the first one's channel, at
+                // 2 / 1&2 note 0x11 on the second one's; the other combinations are always off and mean nothing
+                if isFLX(unit), !(ch == 4 && note == DDJ400.beatFxCh1), !(ch == 5 && note == DDJ400.beatFxCh2) { return }
+                fxSwitchMoved(unit, note, on: on); return
+            }
             guard on else { return }
+            // the FLX4 at 1&2 can send a press on both effect channels: count it once
+            let last = lastFxPress
+            lastFxPress = (unit, ch, note, Date())
+            if last.unit == unit, last.note == note, last.ch != ch, Date().timeIntervalSince(last.at) < 0.1 { return }
+            let f = fxModel(unit)
             switch note {
-            case DDJ400.beatFxCh1: mixer.filterTarget = .ch1
-            case DDJ400.beatFxCh2: mixer.filterTarget = .ch2
-            case DDJ400.beatFxMaster: mixer.filterTarget = .master
-            case DDJ400.beatFxOn: mixer.filterOn.toggle()
-            case DDJ400.beatFxShiftOn: mixer.filterOn = false
-            case DDJ400.beatLeft: mixer.filterMode = MixerModel.FilterMode(rawValue: max(0, mixer.filterMode.rawValue - 1))!
-            case DDJ400.beatRight: mixer.filterMode = MixerModel.FilterMode(rawValue: min(2, mixer.filterMode.rawValue + 1))!
+            case DDJ400.beatFxOn: f.on.toggle()
+            case DDJ400.beatFxShiftOn: f.on = false
+            case DDJ400.beatLeft: f.mode = MixerModel.FilterMode(rawValue: max(0, f.mode.rawValue - 1))!
+            case FLX4.fxSelect: f.mode = MixerModel.FilterMode(rawValue: (f.mode.rawValue + 1) % 3)!
+            case FLX4.fxSelectBack: f.mode = MixerModel.FilterMode(rawValue: (f.mode.rawValue + 2) % 3)!
+            case DDJ400.beatRight: f.mode = MixerModel.FilterMode(rawValue: min(2, f.mode.rawValue + 1))!
             default: break
             }
         } else if ch == 6 {
             switch note {
-            case DDJ400.loadDeck1: if on { loadSelected(to: side[0]) }
-            case DDJ400.loadDeck2: if on { loadSelected(to: side[1]) }
-            case DDJ400.browsePress: if on { library.browsePress() }
-            case DDJ400.browseShift: if on { library.browseBack() }
+            case DDJ400.loadDeck1: if on { loadSelected(to: deckIndex(unit, 0)) }
+            case DDJ400.loadDeck2: if on { loadSelected(to: deckIndex(unit, 1)) }
+            case DDJ400.browsePress: if on { browser(forUnit: unit).browsePress() }
+            case DDJ400.browseShift: if on { browser(forUnit: unit).browseBack() }
             default: break
             }
         } else if ch >= DDJ400.padsDeck1 && ch <= DDJ400.padsDeck2Shift {
             let deck = ch < DDJ400.padsDeck2 ? 0 : 1
             let shifted = ch == DDJ400.padsDeck1Shift || ch == DDJ400.padsDeck2Shift
-            let d = allDecks[side[deck]]
+            let d = allDecks[deckIndex(unit, deck)]
             let pad = Int(note & 0x0F)
             let mode: DeckModel.PadMode?
             switch note & 0xF0 {
@@ -829,7 +1081,11 @@ import IOKit.pwr_mgt
             case 0x60: mode = .beatLoop
             default: mode = nil
             }
-            if let mode, pad < 8 {
+            if isFLX(unit) {
+                // the FLX4 can't be told which pad mode to be in, so its pads always do what the app shows
+                if pad < 8 { on ? d.padDown(pad, shifted: shifted) : d.padUp(pad) }
+                if !on { ledCache[unit][UInt16(0x90 | ch) << 8 | UInt16(note)] = nil }     // it may have changed the light itself
+            } else if let mode, pad < 8 {
                 d.setModeFromDevice(mode)
                 on ? d.padDown(pad, shifted: shifted) : d.padUp(pad)
             }
@@ -845,8 +1101,9 @@ import IOKit.pwr_mgt
         case .beatJump: note = DDJ400.modeBeatJump
         case .sampler: note = DDJ400.modeSampler
         }
-        guard let s = side.firstIndex(of: d.index) else { return }   // not on the controller now
-        midi.send(0x90 | UInt8(s), note, 0x7F)
+        for u in 0..<2 where controllerNames[u] != nil && !isFLX(u) {     // the FLX4 only gets lights (tick)
+            for ch in 0..<2 where deckIndex(u, ch) == d.index { midi.send(u, [0x90 | UInt8(ch), note, 0x7F]) }
+        }
     }
 
     func setMaster(_ i: Int) {
@@ -874,36 +1131,78 @@ import IOKit.pwr_mgt
     private func tick() {
         updateMaster()
         decks.forEach { $0.tick() }
-        keepAwake(decks.contains { $0.playing })
+        keepAwake(decks.contains { $0.playing } || recordingTime != nil)
+        if recordingTime != nil {
+            let s = Int(engine.recorder.seconds)
+            if s != recordingTime { recordingTime = s }
+        }
+        for u in 0..<(splitLayout ? 2 : 1) { fx[u].follow(beat: effectBeat(u)) }
         guard controllerName != nil else { return }
         blink += 1
         let blinkOn = (blink / 8) % 2 == 0
-        led(0x94, DDJ400.beatFxOn, mixer.filterOn)
-        led(0x94, DDJ400.beatFxShiftOn, mixer.filterOn)
-        for (s, i) in side.enumerated() {
-            let d = allDecks[i]
-            let ch = UInt8(s)
-            led(0x90 | ch, DDJ400.vinylMode, true)
-            led(0x90 | ch, DDJ400.play, d.playing || (d.hasTrack && !d.playing && blinkOn))
-            led(0x90 | ch, DDJ400.cue, d.hasTrack && (d.atCue || (!d.playing && blinkOn)))
-            led(0x90 | ch, DDJ400.headphoneCue, d.pfl)
-            led(0x90 | ch, DDJ400.sync, d.syncOn)
-            led(0x90 | ch, DDJ400.loopIn, d.loopActive)
-            led(0x90 | ch, DDJ400.loopOut, d.loopActive)
-            led(0x90 | ch, DDJ400.reloopExit, d.loopIn != nil && d.loopOut != nil)
-            let padCh = 0x90 | (s == 0 ? DDJ400.padsDeck1 : DDJ400.padsDeck2)
-            for i in 0..<8 { led(padCh, UInt8(i), d.hotCues[i] != nil) }
-            for i in 0..<8 { led(padCh, 0x30 + UInt8(i), true) }     // sampler: every slot has a sound
-            let loopLen = d.loopActive ? (d.loopOut ?? 0) - (d.loopIn ?? 0) : 0
-            for i in 0..<8 {
-                let on = loopLen > 0 && abs(loopLen - DeckModel.loopBeats[i] * (d.beatLength ?? 0.5)) < 0.002
-                led(padCh, 0x60 + UInt8(i), on)
+        for u in 0..<2 where controllerNames[u] != nil {
+            let flx = isFLX(u)
+            for st: UInt8 in flx ? [0x94, 0x95] : [0x94] {
+                led(u, st, DDJ400.beatFxOn, fxModel(u).on)
+                led(u, st, DDJ400.beatFxShiftOn, fxModel(u).on)
             }
-            let lvl = max(d.p.pointee.meterL, d.p.pointee.meterR)
-            let db = 20 * log10(max(lvl, 1e-5))
-            let vu = UInt8(max(0, min(127, (Double(db) + 42) / 42 * 127)))
-            send(0xB0 | ch, DDJ400.vuMeter, vu)
+            for s in 0..<2 {
+                let d = allDecks[deckIndex(u, s)]
+                let ch = UInt8(s)
+                led(u, 0x90 | ch, DDJ400.vinylMode, true)
+                led(u, 0x90 | ch, DDJ400.play, d.playing || (d.hasTrack && !d.playing && blinkOn))
+                led(u, 0x90 | ch, DDJ400.cue, d.hasTrack && (d.atCue || (!d.playing && blinkOn)))
+                led(u, 0x90 | ch, DDJ400.headphoneCue, d.pfl)
+                led(u, 0x90 | ch, DDJ400.sync, d.syncOn)
+                led(u, 0x90 | ch, DDJ400.loopIn, d.loopActive)
+                led(u, 0x90 | ch, DDJ400.loopOut, d.loopActive)
+                led(u, 0x90 | ch, DDJ400.reloopExit, flx ? d.loopActive : d.loopIn != nil && d.loopOut != nil)
+                if flx { led(u, 0x90 | ch, DDJ400.reloopStop, d.loopIn != nil && d.loopOut != nil) }
+                let padCh = 0x90 | (s == 0 ? DDJ400.padsDeck1 : DDJ400.padsDeck2)
+                let loopLen = d.loopActive ? (d.loopOut ?? 0) - (d.loopIn ?? 0) : 0
+                func loopLit(_ i: Int) -> Bool { loopLen > 0 && abs(loopLen - DeckModel.loopBeats[i] * (d.beatLength ?? 0.5)) < 0.002 }
+                if flx {
+                    for k in AppModel.flxModeKeys { led(u, 0x90 | ch, k.note, k.mode == d.padMode) }
+                    // whichever mode the FLX4 thinks it is in, its pads show the app's (with SHIFT held too)
+                    for i in 0..<8 {
+                        let on: Bool
+                        switch d.padMode {
+                        case .hotCue: on = d.hotCues[i] != nil
+                        case .beatLoop: on = loopLit(i)
+                        case .beatJump: on = d.litPad == i      // dark, lit only while pressed
+                        case .sampler: on = true
+                        }
+                        for bank: UInt8 in stride(from: 0x00, through: 0x70, by: 0x10) {
+                            led(u, padCh, bank + UInt8(i), on)
+                            led(u, padCh + 1, bank + UInt8(i), on)
+                        }
+                    }
+                } else {
+                    for i in 0..<8 {
+                        led(u, padCh, UInt8(i), d.hotCues[i] != nil)
+                        led(u, padCh, 0x30 + UInt8(i), true)                     // sampler: every slot has a sound
+                        led(u, padCh, 0x60 + UInt8(i), loopLit(i))
+                    }
+                }
+                let lvl = max(d.p.pointee.meterL, d.p.pointee.meterR)
+                let db = 20 * log10(max(lvl, 1e-5))
+                let vu = UInt8(max(0, min(127, (Double(db) + 42) / 42 * 127)))
+                send(u, 0xB0 | ch, DDJ400.vuMeter, vu)
+            }
         }
+    }
+
+    /// Beat length for a controller's effect: the deck it is on; on both, the tempo master if it is one of them,
+    /// else the one playing.
+    private func effectBeat(_ u: Int) -> Double {
+        var on = splitLayout ? [allDecks[u * 2], allDecks[u * 2 + 1]] : decks
+        switch fx[u].target {
+        case .ch1: on = [splitLayout ? on[0] : allDecks[engine.master.pointee.sideL]]
+        case .ch2: on = [splitLayout ? on[1] : allDecks[engine.master.pointee.sideR]]
+        case .master: break
+        }
+        let d = on.first { $0.isMaster && $0.playing } ?? on.first { $0.playing && $0.bpm != nil } ?? on.first { $0.bpm != nil }
+        return d?.currentBPM.map { 60 / max(1, $0) } ?? 0.5
     }
 
     /// While any deck plays, the display (and Mac) must not go to sleep.
@@ -918,12 +1217,12 @@ import IOKit.pwr_mgt
         }
     }
 
-    private func led(_ status: UInt8, _ note: UInt8, _ on: Bool) { send(status, note, on ? 0x7F : 0x00) }
+    private func led(_ unit: Int, _ status: UInt8, _ note: UInt8, _ on: Bool) { send(unit, status, note, on ? 0x7F : 0x00) }
 
-    private func send(_ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
+    private func send(_ unit: Int, _ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
         let key = UInt16(status) << 8 | UInt16(d1)
-        if ledCache[key] == d2 { return }
-        ledCache[key] = d2
-        midi.send(status, d1, d2)
+        if ledCache[unit][key] == d2 { return }
+        ledCache[unit][key] = d2
+        midi.send(unit, [status, d1, d2])
     }
 }
